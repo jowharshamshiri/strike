@@ -232,8 +232,9 @@ slow,** so a search counts its steps:
 - **A limit is for one call:** all of `matches`, `replace_all` or `split` together, however many matches there are.
 - **A server that searches texts of strangers sets less.** Count what good texts need, by trying `Limits::new().steps(n)`, and allow ten times that: `Regex::new(r"^\d{4}-\d\d-\d\d$", "u")?.with_limits(Limits::new().steps(1_000))`.
 - A step is one small thing done, some 2 to 10 ns: a character compared, a way taken or given up. Long back references, sets with many strings, and many groups cost steps by their size.
-- `a*b` on a text of `n` letters `a` takes 4 `n`² steps, since it starts at each letter. 1,700 letters reach the default limit. So do some hundred alternatives, `word1|word2|…`, on a long text: each is tried at each place.
-- `^(?:a|b)*$` keeps some 100 bytes for each character, `^.*$` as many, so the default memory is enough for about 2 million characters.
+- `a*b` on a text of `n` letters `a` takes 2 `n`² steps, since it starts at each letter. 2,500 letters reach the default limit. So do some hundred alternatives, `word1|word2|…`, on a long text: each is tried at each place.
+- A quantifier over one character, as in `.*`, `\s+?` or `[^"]{2,}`, keeps 32 bytes however long the text is. One over a group keeps some 100 bytes or more for each time it repeats: the default memory is enough for `^(?:a|b)*$` on about 2 million characters.
+  So write `[ab]*`, and not `(?:a|b)*`.
 - **The memory is that of the ways that are kept. For a moment a search can take three times as much:** their list grows by doubling, and the old one and the new one are both there while it is copied. At the default limit, `^(?:a|b)*$` used 271 MiB,
   and asked the system for 789 MiB of addresses. The list that `split` gives is not counted, nor is what a program keeps of `matches`.
 - `` $` `` for each of `n` matches makes a text of `n`²/2 bytes. It reaches the memory limit and not your machine's.

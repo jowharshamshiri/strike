@@ -18,6 +18,7 @@
 //! | `Open`, `Close` | the start and the end of capturing group `group` |
 //! | `Clear` | sets groups `first` to `first + count - 1` to undefined |
 //! | `RepeatStart`, `RepeatCheck`, `Mark`, `RepeatEnd` | a quantifier (RepeatMatcher, §22.2.2.3.1) on register `register` |
+//! | `Run` | a quantifier over the one character that the next instruction, a `Char` or a `Set`, reads: it runs that itself, once for each step, and then goes on after it |
 //! | `LookStart`, `LookEnd` | a lookahead or lookbehind, which does not backtrack once it has matched |
 //! | `BackReference` | a back reference to the groups of `refs[list]` |
 //! | `Match` | the end of the pattern |
@@ -58,6 +59,8 @@ pub(crate) enum Inst {
     Mark { register: usize },
     /// The end of an iteration: `back` is how far back its `RepeatCheck` is.
     RepeatEnd { register: usize, min: u64, back: usize },
+    /// A quantifier over the `Char` or `Set` that comes next.
+    Run { min: u64, max: u64, greedy: bool },
     /// `after` is how far ahead the instruction after the matching `LookEnd` is.
     LookStart { negative: bool, after: usize },
     LookEnd,

@@ -219,6 +219,36 @@ mutant empty-iteration empty_iterations_end_a_quantifier matcher.rt '           
 mutant most greedy_and_lazy_quantifiers matcher.rt '            if count >= max {' '            if false {'
 mutant least greedy_and_lazy_quantifiers matcher.rt '            } else if count < min {' '            } else if false {'
 mutant lazy greedy_and_lazy_quantifiers matcher.rt '            } else if greedy {' '            } else if true {'
+mutant one-class a_quantifier_over_one_character_keeps_as_much_for_any_length tree.rt '        Kind::One(Inst::Set { .. }) => true,' ''
+mutant one-literal a_quantifier_over_one_character_keeps_as_much_for_any_length tree.rt '        Kind::One(Inst::Char { .. }) => true,' ''
+mutant one-not-empty empty_iterations_end_a_quantifier tree.rt '        _ => false,
+    }
+}
+
+/// `kind`, an Atom' '        _ => true,
+    }
+}
+
+/// `kind`, an Atom'
+mutant one-least greedy_and_lazy_quantifiers matcher.rt 'let must = m.count < min || is_resumed;' 'let must = is_resumed;'
+mutant one-takes-more a_quantifier_over_one_character_gives_back_and_takes_more matcher.rt 'let must = m.count < min || is_resumed;' 'let must = m.count < min;'
+mutant one-most greedy_and_lazy_quantifiers matcher.rt '(greedy && m.count < max)' 'greedy'
+mutant one-greedy greedy_and_lazy_quantifiers matcher.rt '(greedy && m.count < max)' '(m.count < max)'
+mutant one-lazy-most a_quantifier_over_one_character_gives_back_and_takes_more matcher.rt '    if !greedy && m.count < max {' '    if !greedy {'
+mutant one-gives-back a_quantifier_over_one_character_gives_back_and_takes_more matcher.rt '    if greedy && m.pos != m.least {' '    if false {'
+mutant one-not-below a_quantifier_over_one_character_gives_back_and_takes_more matcher.rt '        if m.count <= min {' '        if m.count == 0 {'
+mutant one-count-again a_quantifier_over_one_character_gives_back_and_takes_more matcher.rt '            if must {
+                m.count = 0;' '            if must {'
+mutant one-count-next a_quantifier_over_one_character_gives_back_and_takes_more matcher.rt '    m.count = 0;
+    m.pc = after;' '    m.pc = after;'
+mutant one-count-kept a_quantifier_over_one_character_gives_back_and_takes_more matcher.rt '            m.count = count;
+' ''
+mutant one-least-kept a_quantifier_over_one_character_gives_back_and_takes_more matcher.rt '            m.least = least;
+' ''
+mutant one-back-direction lookbehind_matches_backward matcher.rt 'match read(input, pos, program.pairs, !backward) {' 'match read(input, pos, program.pairs, true) {'
+mutant one-back-pairs a_quantifier_over_one_character_gives_back_and_takes_more matcher.rt 'match read(input, pos, program.pairs, !backward) {' 'match read(input, pos, false, !backward) {'
+mutant look-less lookahead matcher.rt '                Frame::Less { .. } => true,' '                Frame::Less { .. } => false,'
+mutant look-more lookahead matcher.rt '                Frame::More { .. } => true,' '                Frame::More { .. } => false,'
 mutant undo-capture alternatives_take_the_first_that_matches matcher.rt '            store_usize(&mut m.starts, group, start);
             store_usize(&mut m.ends, group, end);
             Resume::Failing' '            Resume::Failing'

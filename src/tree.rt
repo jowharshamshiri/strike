@@ -42,6 +42,8 @@ pub(crate) enum Kind {
     /// A quantifier (RepeatMatcher, §22.2.2.3.1): each iteration first sets the groups that the body holds, `first` to
     /// `first + count - 1`, to undefined.
     Repeat { register: usize, min: u64, max: u64, greedy: bool, first: usize, count: usize, body: usize },
+    /// A quantifier over one character, whose instruction is the node `body`.
+    Run { min: u64, max: u64, greedy: bool, body: usize },
 }
 
 /// An alternative of a disjunction: which one, and the place that the disjunction itself is in. Two groups that are in different
@@ -158,10 +160,23 @@ fn next_alternative(p: &mut Parser, open: &mut Open) -> Result<(), PatternError>
     Ok(())
 }
 
+/// Whether `kind` reads one character, always.
+fn is_character(kind: Kind) -> bool {
+    match kind {
+        Kind::One(Inst::Char { .. }) => true,
+        Kind::One(Inst::Set { .. }) => true,
+        _ => false,
+    }
+}
+
 /// `kind`, an Atom (or a QuantifiableAssertion outside Unicode mode) that held the groups after `groups_before`, with the
 /// Quantifier that follows it if there is one.
 fn quantified(p: &mut Parser, pattern: &[u32], kind: Kind, groups_before: usize) -> Result<Kind, PatternError> {
     let Some(Quantifier { min, max, greedy }) = quantifier(p, pattern)? else { return Ok(kind) };
+    if is_character(kind) {
+        grow(p, 1, p.at)?;
+        return Ok(Kind::Run { min, max, greedy, body: add_node(p, kind) });
+    }
     grow(p, 5, p.at)?;
     let register = p.registers;
     p.registers = register.saturating_add(1);
@@ -638,6 +653,10 @@ fn write_node(code: &mut Vec<Inst>, tasks: &mut Vec<Task>, jumps: usize, kind: K
                 code.push(Inst::Clear { first, count });
             }
             code.push(Inst::Mark { register });
+            tasks.push(Task::Node(body));
+        }
+        Kind::Run { min, max, greedy, body } => {
+            code.push(Inst::Run { min, max, greedy });
             tasks.push(Task::Node(body));
         }
     }

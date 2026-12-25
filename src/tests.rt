@@ -127,6 +127,65 @@ fn greedy_and_lazy_quantifiers() {
     assert!(same(&search(b"x{2,}", b"", b"xxxx").unwrap(), &[(0, 4)]));
     assert!(search(b"x{3}", b"", b"xx").is_none());
     assert!(same(&search(b"^(a+)\\1*,\\1+$", b"", b"aaaaaaaaaa,aaaaaaaaaaaaaaa").unwrap(), &[(0, 26), (0, 5)]));
+    // Over more than one character.
+    assert!(same(&search(b"(?:ab){1,2}", b"", b"ababab").unwrap(), &[(0, 4)]));
+    assert!(same(&search(b"(?:ab){1,2}?", b"", b"ababab").unwrap(), &[(0, 2)]));
+    assert!(same(&search(b"(?:ab){2,}?", b"", b"ababab").unwrap(), &[(0, 4)]));
+    assert!(search(b"(?:ab){2,3}", b"", b"abb").is_none());
+}
+
+#[test]
+#[partial]
+fn a_quantifier_over_one_character_gives_back_and_takes_more() {
+    // One less at a time, but not less than the least; one more at a time, but not more than the most.
+    assert!(same(&search(b"^(a*)(a{2})$", b"", b"aaaaa").unwrap(), &[(0, 5), (0, 3), (3, 5)]));
+    assert!(same(&search(b"^(a{1,3})(a*)$", b"", b"aaaaa").unwrap(), &[(0, 5), (0, 3), (3, 5)]));
+    assert!(search(b"^a{4,}a{2}$", b"", b"aaaaa").is_none());
+    assert!(same(&search(b"^(a{3,})(a*)a$", b"", b"aaaa").unwrap(), &[(0, 4), (0, 3), (3, 3)]));
+    assert!(same(&search(b"^(a*?)(a{0,2})$", b"", b"aaaaa").unwrap(), &[(0, 5), (0, 3), (3, 5)]));
+    assert!(same(&search(b"^(a{1,3}?)(a{2})$", b"", b"aaaaa").unwrap(), &[(0, 5), (0, 3), (3, 5)]));
+    assert!(search(b"^a{1,3}?a$", b"", b"aaaaa").is_none());
+    assert!(search(b"^a*?b", b"", b"aac").is_none());
+    assert!(matches(b"^(?:a{2}|[ab]{2})$", b"", b"ab"));
+    assert!(same(&search(b"^(a?)(a??)(a?)", b"", b"aa").unwrap(), &[(0, 2), (0, 1), (1, 1), (1, 2)]));
+    // Two that share a text, and one in an iteration of another.
+    assert!(same(&search(b"^([ab]*)([bc]*?)(c+)$", b"", b"abbcc").unwrap(), &[(0, 5), (0, 3), (3, 3), (3, 5)]));
+    assert!(same(&search(b"^(?:([a-c]*)-)+$", b"", b"ab-c-").unwrap(), &[(0, 5), (3, 4)]));
+    // Backward, where it gives back at the front.
+    assert!(same(&search(b"(?<=^(\\w{2,})(\\w*))-", b"", b"abcde-").unwrap(), &[(5, 6), (0, 2), (2, 5)]));
+    assert!(same(&search(b"(?<=^(\\w*)(\\w{1,3}?))-", b"", b"abcde-").unwrap(), &[(5, 6), (0, 4), (4, 5)]));
+    // By whole characters: a surrogate pair with `u`, a half without, and the bytes of a str.
+    let pairs: [u16; 6] = [0xd83d, 0xd83d, 0xde00, 0xd83d, 0xde00, 0xde00];
+    assert!(same(&search_units(&units(b"^(.*)(.{2})$"), b"u", &pairs).unwrap(), &[(0, 6), (0, 3), (3, 6)]));
+    assert!(same(&search_units(&units(b"^(.*)(.{2})$"), b"", &pairs).unwrap(), &[(0, 6), (0, 4), (4, 6)]));
+    assert!(same(&search_units(&units(b"(?<=^(.{2})(.*))$"), b"u", &pairs).unwrap(), &[(6, 6), (0, 3), (3, 6)]));
+    let two = regex("^(.*)(.{2})$", "");
+    let found = two.find("a\u{e9}\u{4e00}\u{1f600}b").unwrap().unwrap();
+    assert!(found.group_range(1) == Some((0, 6)) && found.group_range(2) == Some((6, 11)));
+}
+
+/// What a quantifier over one character keeps to go back to is as much for ten million characters as for ten.
+#[test]
+#[partial]
+fn a_quantifier_over_one_character_keeps_as_much_for_any_length() {
+    let patterns = [
+        ("^a*$", ""), ("^a+?$", ""), ("^[^b]*$", ""), ("^\\D+$", "u"), ("^[a-z]{2,}?$", "i"), ("^.*b", ""), ("^.*?b", "s"), ("^\\p{L}+!", "v"), ("(?<=^a*)$", ""),
+    ];
+    for count in [10, 10_000_000] {
+        let text = "a".repeat(count);
+        let wide = units(text.as_bytes());
+        for (pattern, flags) in patterns {
+            let is_match = !pattern.ends_with('b') && !pattern.ends_with('!');
+            let one = regex(pattern, flags).with_limits(Limits::new().memory(1_024));
+            let start = if pattern.starts_with("(?<=") { count } else { 0 };
+            assert!(one.find_at(&text, start).unwrap().is_some() == is_match);
+            let mut steps: u64 = 1_000_000_000;
+            let found = compiled(&units(pattern.as_bytes()), flags.as_bytes()).match_at(&wide, start, &mut steps, 1_024).unwrap();
+            assert!(found.is_some() == is_match);
+            // And each character takes a step.
+            assert!(1_000_000_000 - steps >= count as u64);
+        }
+    }
 }
 
 #[test]
@@ -188,6 +247,7 @@ fn lookahead() {
     assert!(same(&captures, &[(0, 8), (0, 2), U, (3, 8)]));
     // One that has matched is not entered again, also not inside another.
     assert!(same(&search(b"(?=(?=(a+))a*b\\1).", b"", b"baaabac").unwrap(), &[(3, 4), (3, 4)]));
+    assert!(search(b"^(?=(?=(a+?))\\1b).", b"", b"aab").is_none());
 }
 
 #[test]
@@ -644,9 +704,9 @@ fn what_surprises_without_u() {
 #[test]
 #[partial]
 fn default_limits() {
-    // 4 steps for each pair of letters, against 10 million and a thousand for each.
-    assert!(!regex("a*b", "").is_match(&"a".repeat(1_700)).unwrap());
-    assert!(regex("a*b", "").is_match(&"a".repeat(1_800)) == Err(SearchError::TooManySteps));
+    // 2 steps for each pair of letters, against 10 million and a thousand for each.
+    assert!(!regex("a*b", "").is_match(&"a".repeat(2_400)).unwrap());
+    assert!(regex("a*b", "").is_match(&"a".repeat(2_600)) == Err(SearchError::TooManySteps));
     let date = regex("^\\d{4}-\\d\\d-\\d\\d$", "u").with_limits(Limits::new().steps(1_000));
     assert!(date.is_match("2026-12-25").unwrap() && !date.is_match("2026-12-255").unwrap());
 }

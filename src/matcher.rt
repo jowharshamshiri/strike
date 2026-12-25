@@ -7,9 +7,13 @@
 //! to a choice point undoes, in reverse, every change made after it. A lookaround that has matched removes the
 //! choice points made inside it, and keeps the changes, since the matcher never backtracks into it (§22.2.2.4).
 //!
+//! A quantifier over one character has nothing to undo, so it has one entry on the stack however many characters it went over: where it
+//! stands, and how far it may go back or how many it has taken.
+//!
 //! What costs a step, so that a step takes about the same time whatever the pattern:
 //!
 //! - an instruction that is run, and an entry that is taken off the stack
+//! - each character that a quantifier over one character goes over, or gives back
 //! - each string of a set that is tried, and each 4 characters that a string or a back reference compares
 //! - each group that an iteration clears or that a named back reference looks through
 //! - each entry of the stack that the end of a lookaround passes
@@ -57,6 +61,10 @@ enum Frame {
     Choice { pc: usize, pos: usize },
     /// The `Strings` instruction at `pc` matched at `pos`: try its strings from `next` on.
     Strings { pc: usize, pos: usize, next: usize },
+    /// The greedy `Run` at `pc` went to `pos`: give one character back, unless it is at `least`.
+    Less { pc: usize, pos: usize, least: usize },
+    /// The lazy `Run` at `pc` went to `pos` over `count` characters: take one more.
+    More { pc: usize, pos: usize, count: u64 },
     /// A lookaround that has not ended; on failure inside a negative one, resume at `resume` at index `pos`.
     Look { pos: usize, negative: bool, resume: usize },
     /// A group's capture before a change.
@@ -84,6 +92,12 @@ pub(crate) struct Machine {
     stack: Vec<Frame>,
     /// The string to try first when the `Strings` instruction at `pc` runs, when backtracking resumes it.
     next_string: Option<usize>,
+    /// How many characters the `Run` at `pc` has gone over.
+    count: u64,
+    /// Where that `Run` was when it had gone over as few as it may.
+    least: usize,
+    /// Whether backtracking resumes that `Run`, which then gives back a character or takes one more.
+    is_resumed: bool,
     /// Steps that the last instruction took beside its own.
     extra: usize,
     /// Whether a match has left the lists as they were in it.
@@ -133,6 +147,9 @@ impl Machine {
             marks: Vec::new(),
             stack: Vec::new(),
             next_string: None,
+            count: 0,
+            least: 0,
+            is_resumed: false,
             extra: 0,
             is_used: true,
         }
@@ -369,18 +386,77 @@ fn go_on(m: &mut Machine) -> Step {
     }
 }
 
-/// The end of a character test: moves past the character read, `found`, if it `matched`.
-fn advance_if(m: &mut Machine, found: Option<(u32, usize)>, matched: bool) -> Step {
-    match found {
-        Some((_, after)) => {
-            if matched {
-                m.pos = after;
-                return go_on(m);
-            }
-            Step::Fail
-        }
-        None => Step::Fail,
+/// The place after the character at `pos` if a `Char` with these fields takes it.
+fn past_char(input: Text<'_>, pairs: bool, pos: usize, value: u32, fold: Fold, backward: bool) -> Option<usize> {
+    let (code, next) = read(input, pos, pairs, backward)?;
+    if canonicalize(code, fold) == value { Some(next) } else { None }
+}
+
+/// The place after the character at `pos` if a `Set` with these fields takes it.
+fn past_set(program: &Program, input: Text<'_>, pos: usize, set: usize, invert: bool, fold: Fold, backward: bool) -> Option<usize> {
+    let (code, next) = read(input, pos, program.pairs, backward)?;
+    let chars = program.sets.get(set)?;
+    if contains(&chars.ranges, canonicalize(code, fold)) != invert { Some(next) } else { None }
+}
+
+/// The place after the character at `pos` if `inst`, a `Char` or a `Set`, takes it.
+fn past_character(program: &Program, input: Text<'_>, inst: Inst, pos: usize) -> Option<usize> {
+    match inst {
+        Inst::Char { value, fold, backward } => past_char(input, program.pairs, pos, value, fold, backward),
+        Inst::Set { set, invert, fold, backward } => past_set(program, input, pos, set, invert, fold, backward),
+        _ => None,
     }
+}
+
+/// The place before the last character that a `Run` of `inst` went over to `pos`, which is not before `least`.
+fn one_less(program: &Program, input: Text<'_>, inst: Inst, pos: usize, least: usize) -> usize {
+    let backward = match inst {
+        Inst::Char { backward, .. } => backward,
+        Inst::Set { backward, .. } => backward,
+        _ => false,
+    };
+    match read(input, pos, program.pairs, !backward) {
+        Some((_, at)) => if backward { at.min(least) } else { at.max(least) },
+        None => least,
+    }
+}
+
+/// The `Run` at `m.pc`: goes over one character and stays, or goes on after the character's instruction, with an entry on the stack if
+/// it can also go over fewer characters, or more.
+fn run_characters(program: &Program, input: Text<'_>, m: &mut Machine, min: u64, max: u64, greedy: bool) -> Step {
+    let Some(at) = forward(m.pc, 1) else { return Step::Fail };
+    let Some(after) = forward(m.pc, 2) else { return Step::Fail };
+    let Some(&inst) = program.code.get(at) else { return Step::Fail };
+    let is_resumed = m.is_resumed;
+    m.is_resumed = false;
+    if greedy && is_resumed {
+        m.pos = one_less(program, input, inst, m.pos, m.least);
+    } else {
+        if m.count <= min {
+            m.least = m.pos;
+        }
+        let must = m.count < min || is_resumed;
+        if must || (greedy && m.count < max) {
+            if let Some(next) = past_character(program, input, inst, m.pos) {
+                m.count = m.count.saturating_add(1);
+                m.pos = next;
+                return Step::Next;
+            }
+            if must {
+                m.count = 0;
+                return Step::Fail;
+            }
+        }
+    }
+    if greedy && m.pos != m.least {
+        m.stack.push(Frame::Less { pc: m.pc, pos: m.pos, least: m.least });
+    }
+    if !greedy && m.count < max {
+        m.stack.push(Frame::More { pc: m.pc, pos: m.pos, count: m.count });
+    }
+    m.count = 0;
+    m.pc = after;
+    Step::Next
 }
 
 /// The place in `items`, which are by their first or last characters (`key_of`), of the first with `key` or a later one.
@@ -453,6 +529,8 @@ fn end_lookaround(m: &mut Machine) -> Step {
             let cut = match *slot {
                 Frame::Choice { .. } => true,
                 Frame::Strings { .. } => true,
+                Frame::Less { .. } => true,
+                Frame::More { .. } => true,
                 Frame::Look { .. } => true,
                 _ => false,
             };
@@ -499,22 +577,16 @@ fn step(program: &Program, input: Text<'_>, m: &mut Machine) -> Step {
     let pairs = program.pairs;
     match inst {
         Inst::Char { value, fold, backward } => {
-            let found = read(input, m.pos, pairs, backward);
-            let matched = match found {
-                Some((code, _)) => canonicalize(code, fold) == value,
-                None => false,
-            };
-            advance_if(m, found, matched)
+            let Some(next) = past_char(input, pairs, m.pos, value, fold, backward) else { return Step::Fail };
+            m.pos = next;
+            go_on(m)
         }
         Inst::Set { set, invert, fold, backward } => {
-            let found = read(input, m.pos, pairs, backward);
-            let Some(chars) = program.sets.get(set) else { return Step::Fail };
-            let matched = match found {
-                Some((code, _)) => contains(&chars.ranges, canonicalize(code, fold)) != invert,
-                None => false,
-            };
-            advance_if(m, found, matched)
+            let Some(next) = past_set(program, input, m.pos, set, invert, fold, backward) else { return Step::Fail };
+            m.pos = next;
+            go_on(m)
         }
+        Inst::Run { min, max, greedy } => run_characters(program, input, m, min, max, greedy),
         Inst::Strings { list, fold, backward, done } => run_strings(program, input, m, list, fold, backward, done),
         Inst::LineStart { multiline } => {
             let at_start = m.pos == 0 || (multiline && ends_line(read_backward(input, m.pos, false)));
@@ -657,6 +729,20 @@ fn backtrack(m: &mut Machine) -> Resume {
             m.next_string = Some(next);
             Resume::Resumed
         }
+        Frame::Less { pc, pos, least } => {
+            m.pc = pc;
+            m.pos = pos;
+            m.least = least;
+            m.is_resumed = true;
+            Resume::Resumed
+        }
+        Frame::More { pc, pos, count } => {
+            m.pc = pc;
+            m.pos = pos;
+            m.count = count;
+            m.is_resumed = true;
+            Resume::Resumed
+        }
         Frame::Look { pos, negative, resume } => {
             if negative {
                 m.pc = resume;
@@ -720,6 +806,8 @@ fn attempt(program: &Program, input: Text<'_>, m: &mut Machine, begin: usize, le
     m.pc = 0;
     m.pos = begin;
     m.next_string = None;
+    m.count = 0;
+    m.is_resumed = false;
     let most = memory / FRAME;
     let mut failing = false;
     'run: while *left > 0 {

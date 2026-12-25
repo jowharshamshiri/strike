@@ -29,8 +29,8 @@ impl Regex {
     }
 
     /// The first match that starts at `start` or after it: the whole match and then each group, by where it starts and ends, or
-    /// None for a group that took no part. Each step lowers `steps`, and at 0 the answer is `TooManySteps`. The search takes at most
-    /// about `memory` bytes.
+    /// None for a group that took no part. Each step lowers `steps`, and at 0 the answer is `TooManySteps`. The choices
+    /// that the search keeps take at most `memory` bytes, and for a moment up to three times that is reserved, as their list grows.
     ///
     /// With `u` or `v`, a start between the two halves of a pair stands for the pair, so a match may start one unit before it.
     pub fn find_at(

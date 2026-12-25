@@ -748,7 +748,8 @@ fn attempt(program: &Program, input: Text<'_>, m: &mut Machine, begin: usize, le
 }
 
 /// The first match at `from` or, unless `only_there`, after it. Each step lowers `left` by one, and the search stops when there is
-/// none left; its stack takes at most `memory` bytes. A place between the two halves of a surrogate pair that is one character
+/// none left. The entries of its stack take at most `memory` bytes; the stack grows by doubling, so for a moment up to three times that is
+/// reserved. A place between the two halves of a surrogate pair that is one character
 /// stands for the pair, so a match may then start one code unit before `from`.
 pub(crate) fn search(
     program: &Program, input: Text<'_>, m: &mut Machine, from: usize, only_there: bool, left: &mut u64, memory: usize,

@@ -8,12 +8,12 @@ use strike::{PatternError, Regex, SearchError};
 
 /// Whether a field holds a date. A pattern matches anywhere in a text, so `^` and `$` say that it has to be all of it.
 fn is_date(field: &str) -> Result<bool, Failure> {
-    Ok(Regex::new(r"^\d{4}-\d\d-\d\d$", "")?.is_match(field)?)
+    Ok(Regex::new(r"^\d{4}-\d\d-\d\d$", "u")?.is_match(field)?)
 }
 
 /// The address and the path of a line of a web server's log.
 fn request(line: &str) -> Result<Option<(String, String)>, Failure> {
-    let request = Regex::new(r#"^(?<address>\S+) [^"]*"(?<verb>[A-Z]+) (?<path>\S+)"#, "")?;
+    let request = Regex::new(r#"^(?<address>\S+) [^"]*"(?<verb>[A-Z]+) (?<path>\S+)"#, "u")?;
     let Some(found) = request.find(line)? else { return Ok(None) };
     match (found.name("address"), found.name("path")) {
         (Some(address), Some(path)) => Ok(Some((address.to_string(), path.to_string()))),
@@ -23,24 +23,24 @@ fn request(line: &str) -> Result<Option<(String, String)>, Failure> {
 
 /// `2026-12-25` as `25.12.2026`, wherever it stands.
 fn day_first(text: &str) -> Result<String, Failure> {
-    Ok(Regex::new(r"(\d{4})-(\d\d)-(\d\d)", "")?.replace_all(text, "$3.$2.$1")?)
+    Ok(Regex::new(r"(\d{4})-(\d\d)-(\d\d)", "u")?.replace_all(text, "$3.$2.$1")?)
 }
 
 fn fields(text: &str) -> Result<Vec<&str>, Failure> {
-    Ok(Regex::new(r"\s*[,;]\s*", "")?.split(text)?)
+    Ok(Regex::new(r"\s*[,;]\s*", "u")?.split(text)?)
 }
 
-/// What a match is replaced by can also be worked out, by a loop over the matches.
+/// What a match is replaced by can also be worked out, by a loop over the matches. A number too large to double stays as it is.
 fn doubled(text: &str) -> Result<String, Failure> {
-    let numbers = Regex::new(r"\d+", "")?;
+    let numbers = Regex::new(r"\d+", "u")?;
     let mut out = String::new();
     let mut kept = 0;
     for found in numbers.matches(text) {
         let found = found?;
         out.push_str(text.get(kept..found.start()).unwrap_or(""));
-        match found.as_str().parse::<u32>() {
-            Ok(number) => out.push_str(&number.saturating_mul(2).to_string()),
-            Err(_) => out.push_str(found.as_str()),
+        match found.as_str().parse::<u64>().ok().and_then(|number| number.checked_mul(2)) {
+            Some(twice) => out.push_str(&twice.to_string()),
+            None => out.push_str(found.as_str()),
         }
         kept = found.end();
     }
@@ -166,11 +166,11 @@ character or past the end is an error.
 A text that comes from elsewhere and is to stand as it is needs `$$` for each `$`.
 
 **`split`** gives the parts between the matches, also empty ones. A match that is empty parts two characters, and never cuts at the start, at the end or right after another match. **An empty text gives one empty part.** Unlike `split`
-in JavaScript and Python, it leaves the groups out, and unlike JavaScript's it gives that one part also if the pattern matches nothing.
+in JavaScript and Python, it leaves the groups out, and unlike JavaScript's it gives that one part also if the pattern matches the empty text.
 
 **`name`** gives the group with a name. Several groups may have one name if they stand in different alternatives, as in `(?<n>a)|(?<n>b)`; it is then the one that took part.
 
-**`escape`** gives a pattern that matches a text and nothing else, with any flags. Its result may stand anywhere in a pattern where a character may, in a class too, and after `\1` or `\0`: a letter or digit at its beginning is written as `\x61`. Before a
+**`escape`** gives a pattern that matches a text and nothing else, whatever the flags; only with `i` it matches other case too. Its result may stand anywhere in a pattern where a character may, in a class too, and after `\1` or `\0`: a letter or digit at its beginning is written as `\x61`. Before a
 quantifier it needs a group, `(?:…)`, or only its last character repeats. In a class it stands for each of its characters.
 
 ### Errors
@@ -184,7 +184,7 @@ quantifier it needs a group, `(?:…)`, or only its last character repeats. In a
 | `UnicodeAndSets` | Both `u` and `v` |
 | `UnmatchedParenthesis`, `UnterminatedGroup` | A `)` without its `(`, a `(` without its `)` |
 | `InvalidGroup` | `(?` followed by nothing that is known |
-| `InvalidModifiers` | `(?i-m:` with a letter twice, or none |
+| `InvalidModifiers` | `(?ii:`, a letter twice, or `(?-:`, none at all |
 | `NothingToRepeat` | A quantifier after nothing, or after `^`, `$`, `\b`, a lookbehind and, with `u` or `v`, a lookahead |
 | `QuantifierOutOfOrder` | `{3,2}` |
 | `LoneSyntaxCharacter` | `{`, `}` or `]` alone, with `u` or `v` |
@@ -234,9 +234,11 @@ slow,** so a search counts its steps:
 - A step is one small thing done, some 2 to 10 ns: a character compared, a way taken or given up. Long back references, sets with many strings, and many groups cost steps by their size.
 - `a*b` on a text of `n` letters `a` takes 4 `n`² steps, since it starts at each letter. 1,700 letters reach the default limit. So do some hundred alternatives, `word1|word2|…`, on a long text: each is tried at each place.
 - `^(?:a|b)*$` keeps some 100 bytes for each character, `^.*$` as many, so the default memory is enough for about 2 million characters.
+- **The memory is that of the ways that are kept. For a moment a search can take three times as much:** their list grows by doubling, and the old one and the new one are both there while it is copied. At the default limit, `^(?:a|b)*$` used 271 MiB,
+  and asked the system for 789 MiB of addresses. The list that `split` gives is not counted, nor is what a program keeps of `matches`.
 - `` $` `` for each of `n` matches makes a text of `n`²/2 bytes. It reaches the memory limit and not your machine's.
 
-**Compiling needs no such limit.** Its time and memory are at most in proportion to the pattern, and `MAX_PROGRAM` bounds both: no pattern of a million characters that I tried takes more than 0.1 s or 80 MB. It counts instructions, about one for each
+**Compiling needs no such limit.** Its time and memory are at most in proportion to the pattern, and `MAX_PROGRAM` bounds both: of the 48 kinds of hard pattern in `conformance/`, none of a million characters takes more than 0.1 s or 80 MB. It counts instructions, about one for each
 character, and the ranges of sets: a class with `\p{L}` in it has some 700, so there is room for some 700 to 1,400 of those. A `\p{L}` outside a class is kept once.
 
 ## UTF-16
@@ -262,7 +264,7 @@ one. `memory` is for one search. `match_at` finds a match only at `start`, as th
 - every name of every property of a pattern, and both ways to ignore case, on all 1,114,112 code points, against Unicode's files
 - the patterns of Test262 that must be refused, 188, and its lists of characters and strings for `\p{…}` and for classes with `v`
 - 9,900 matches that Test262's other files make, as V8 answers them
-- 158 hard patterns and searches, for their time
+- 170 hard patterns and searches, for their time
 
 Rattle is experimental research software: a proof is checked by that toolchain, under the assumptions that the toolchain's proof report
 states. A program built with proofs off has only the tests.

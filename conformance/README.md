@@ -13,7 +13,7 @@
 | Those that must be taken | the same | 152 |
 | Generated files for `\p{…}` and for classes with `v`: lists of characters and strings | the same | 3,492 patterns on a list, and 9,599 answers on strings |
 | Matches of all other files on regular expressions, and on the methods of strings that use them | the same, by V8: see below | 9,900, and 9,034 of them on a `&str` too |
-| Hard patterns and searches | `src/hard.rt` | 158 times |
+| Hard patterns and searches | `src/hard.rt` | 170 times |
 
 `fetch.sh` pins Unicode's files by their SHA-256, and Test262 by its commit. So it does the can [diamondback](https://github.com/jowharshamshiri/diamondback), which reads the sources of Test262. None of this folder is part of the can.
 

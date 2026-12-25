@@ -30,7 +30,8 @@ impl Limits {
         Limits { steps: Some(most), memory: self.memory }
     }
 
-    /// Exactly so many bytes, however long the text is.
+    /// Exactly so many bytes, however long the text is, for the choices that a search keeps or the text that it makes. As these grow, up
+    /// to three times that is reserved for a moment. The list that `split` gives is not counted.
     pub fn memory(self, most: usize) -> Limits {
         Limits { steps: self.steps, memory: Some(most) }
     }

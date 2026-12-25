@@ -5,13 +5,13 @@
 //! question is whether anything grows faster than it may.
 
 use crate::Tally;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use strike::Regex;
 
-/// What compiling any pattern may take, and searching a text of 100,000 characters with the limits that a search has by itself. The
-/// first takes some 0.1 s at most here, and the second about 1 s.
-const COMPILING: Duration = Duration::from_secs(2);
-const SEARCHING: Duration = Duration::from_secs(10);
+/// The milliseconds that compiling any pattern may take, and searching a text of 100,000 characters with the limits that a search
+/// has by itself. The first takes some 100 at most here, and the second about 1,000.
+const COMPILING: u128 = 2_000;
+const SEARCHING: u128 = 10_000;
 
 /// Patterns of about `n` bytes.
 fn patterns(n: usize) -> Vec<(&'static str, String, &'static str)> {
@@ -61,7 +61,7 @@ fn searches(long: usize) -> Vec<(&'static str, String, &'static str, String)> {
 }
 
 /// Calls that do something for each match, and the milliseconds that each takes.
-fn calls(text: &str) -> Vec<(&'static str, usize)> {
+fn calls(text: &str) -> Vec<(&'static str, u128)> {
     let regex = |pattern: &str| Regex::new(pattern, "").unwrap();
     let names: String = (0..5000).map(|i| format!("(?<a{i:05}>)")).collect();
     let many = "(?<a>b)|".repeat(2000);
@@ -70,7 +70,7 @@ fn calls(text: &str) -> Vec<(&'static str, usize)> {
         let start = Instant::now();
         let result = run();
         println!("{name:31}{:>9}{:>10.2} ms  {result}", text.len(), start.elapsed().as_secs_f64() * 1e3);
-        out.push((name, start.elapsed().as_millis() as usize));
+        out.push((name, start.elapsed().as_millis()));
     };
     time("matches of a", &|| regex("a").matches(text).count());
     time("matches of nothing", &|| regex("").matches(text).count());
@@ -95,7 +95,7 @@ pub fn times(tally: &mut Tally) {
             let took = start.elapsed();
             let result = result.err().map_or("compiled".to_string(), |error| error.to_string());
             println!("{name:28}{flags:3}{:>9}{:>10.2} ms  {result}", pattern.len(), took.as_secs_f64() * 1e3);
-            tally.check("hard patterns", took < COMPILING, || format!("{name} of {n}"));
+            tally.check("hard patterns", took.as_millis() < COMPILING, || format!("{name} of {n}"));
         }
     }
     for long in [1_000, 100_000] {
@@ -105,10 +105,10 @@ pub fn times(tally: &mut Tally) {
             let result = regex.is_match(&text);
             let took = start.elapsed();
             println!("{name:28}{flags:3}{:>9}{:>10.2} ms  {result:?}", text.len(), took.as_secs_f64() * 1e3);
-            tally.check("hard searches", took < SEARCHING, || format!("{name} of {long}"));
+            tally.check("hard searches", took.as_millis() < SEARCHING, || format!("{name} of {long}"));
         }
         for (name, took) in calls(&"a".repeat(long)) {
-            tally.check("hard searches", took < SEARCHING.as_millis() as usize, || format!("{name} of {long}"));
+            tally.check("hard searches", took < SEARCHING, || format!("{name} of {long}"));
         }
     }
 }

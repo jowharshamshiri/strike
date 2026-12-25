@@ -112,7 +112,7 @@ pub(crate) fn plus(at: usize, k: usize) -> usize
     if at <= usize::MAX - k { at + k } else { usize::MAX }
 }
 
-/// The code unit at `at`, or `END`.
+/// The character of the pattern at `at`, or `END`.
 pub(crate) fn peek(pattern: &[u32], at: usize) -> u32 {
     match pattern.get(at) {
         Some(&unit) => unit,
@@ -137,8 +137,8 @@ pub(crate) fn pair(lead: u32, trail: u32) -> u32 {
     }
 }
 
-/// The character at `at` and how many code units it takes: a code point in Unicode mode, where a surrogate pair is
-/// one character, and otherwise a code unit. None at the end.
+/// The character at `at` and how many places it takes: two for a surrogate pair of UTF-16 that is one character, with
+/// `unicode`, and otherwise one. None at the end.
 pub(crate) fn char_at(pattern: &[u32], at: usize, unicode: bool) -> Option<(u32, usize)> {
     let first = peek(pattern, at);
     if first == END {
@@ -153,14 +153,14 @@ pub(crate) fn char_at(pattern: &[u32], at: usize, unicode: bool) -> Option<(u32,
     Some((first, 1))
 }
 
-/// Moves past `count` code units.
+/// Moves past `count` places.
 pub(crate) fn skip(p: &mut Parser, count: usize) {
     if count <= usize::MAX - p.at {
         p.at += count;
     }
 }
 
-/// Moves past the code unit `unit` if it is next, and says whether it was.
+/// Moves past `unit` if it is next, and says whether it was.
 pub(crate) fn eat(p: &mut Parser, pattern: &[u32], unit: u32) -> bool {
     if peek(pattern, p.at) == unit {
         skip(p, 1);

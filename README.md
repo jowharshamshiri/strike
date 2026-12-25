@@ -238,7 +238,7 @@ slow,** so a search counts its steps:
   and asked the system for 789 MiB of addresses. The list that `split` gives is not counted, nor is what a program keeps of `matches`.
 - `` $` `` for each of `n` matches makes a text of `n`²/2 bytes. It reaches the memory limit and not your machine's.
 
-**Compiling needs no such limit.** Its time and memory are at most in proportion to the pattern, and `MAX_PROGRAM` bounds both: of the 48 kinds of hard pattern in `conformance/`, none of a million characters takes more than 0.1 s or 80 MB. It counts instructions, about one for each
+**Compiling needs no such limit.** Its time and memory are at most in proportion to the pattern, and `MAX_PROGRAM` bounds both: of the 48 kinds of hard pattern in `conformance/`, none of one or two million characters takes more than 0.1 s or 85 MB. It counts instructions, about one for each
 character, and the ranges of sets: a class with `\p{L}` in it has some 700, so there is room for some 700 to 1,400 of those. A `\p{L}` outside a class is kept once.
 
 ## UTF-16

@@ -114,15 +114,22 @@ pub(crate) fn read_template(program: &Program, by: &str) -> Vec<Part> {
     parts
 }
 
-/// Appends what `found` is replaced by. Each part costs a step, and what it appends counts for the memory.
+/// Appends what `found` is replaced by. Each part costs a step, and one more for each group of its name. What it appends counts for the
+/// memory.
 pub(crate) fn append_parts(
     out: &mut String, parts: &[Part], found: &Match<'_, '_>, steps: &mut u64, memory: usize,
 ) -> Result<(), SearchError> {
     for part in parts {
-        if *steps == 0 {
+        // A name can be that of many groups, which are looked through for the one that took part.
+        let cost = match part {
+            Part::Name(index) => found.groups_named(*index).saturating_add(1),
+            _ => 1,
+        };
+        if *steps < cost as u64 {
+            *steps = 0;
             return Err(SearchError::TooManySteps);
         }
-        *steps -= 1;
+        *steps -= cost as u64;
         let more = match part {
             Part::Text(text) => text.as_str(),
             Part::Group(number) => found.group(*number).unwrap_or(""),
@@ -140,7 +147,8 @@ fn hex_digit(value: u32) -> char {
     char::from(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) })
 }
 
-/// A pattern that matches exactly `text`, with any flags (RegExp.escape, §22.2.5.1).
+/// A pattern in which each character stands for itself, with any flags (RegExp.escape, §22.2.5.1). So it matches `text` and nothing else,
+/// but with `i` other case too.
 pub fn escape(text: &str) -> String {
     let mut out = String::new();
     let mut is_first = true;

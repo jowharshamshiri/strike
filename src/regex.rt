@@ -245,6 +245,14 @@ impl<'r, 't> Match<'r, 't> {
         None
     }
 
+    /// How many groups have the name number `index`.
+    pub(crate) fn groups_named(&self, index: usize) -> usize {
+        match self.program.names.get(index) {
+            Some(entry) => entry.groups.len(),
+            None => 0,
+        }
+    }
+
     /// The text before the match and the text after it.
     pub(crate) fn around(&self) -> (&'t str, &'t str) {
         (between(self.text, 0, self.start), between(self.text, self.end, self.text.len()))

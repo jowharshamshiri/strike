@@ -36,6 +36,10 @@ fn patterns(n: usize) -> Vec<(&'static str, String, &'static str)> {
         ("long name", format!("(?<{}>)", r("a")), ""), ("long name, not ASCII", format!("(?<{}>)", r("é")), ""), ("900 nested", format!("{}{}{}", "(?:".repeat(900), r("a"), ")".repeat(900)), ""),
         ("900 nested (?<=", format!("{}{}{}", "(?<=".repeat(900), r("a"), ")".repeat(900)), ""), ("{1{1{1", r("{1"), ""), ("a{1111", format!("a{{{}", "1".repeat(n)), ""), ("a{0001}", r("a{00000001}"), ""),
         ("\\u{0000", format!("\\u{{{}61}}", "0".repeat(n)), "u"), ("\\1111", r("\\1"), ""), ("\\1 and digits", format!("()\\{}", "1".repeat(n)), ""), ("|", r("|"), ""), ("(?i:)(?-i:)", r("(?i:)(?-i:)"), ""),
+        ("[\\0-\\u{10ffff}...], iv", format!("[{}]", r("\0-\u{10ffff}")), "iv"), ("[\\p{Any}...], iv", format!("[{}]", r("\\p{Any}")), "iv"),
+        ("999 [ around strings", format!("{}\\q{{{q}}}{}", "[".repeat(999), "]".repeat(999)), "v"),
+        ("999 [ around properties", format!("{}{}{}", "[".repeat(999), r("\\p{RGI_Emoji_Modifier_Sequence}"), "]".repeat(999)), "v"),
+        ("names twice, 999 deep", format!("{deep}{half}{shut}|{deep}{half}{shut}", half = &names[..names.len() / 24 * 12], deep = "(?:".repeat(999), shut = ")".repeat(999)), ""),
     ]
 }
 /// Patterns, their flags, and texts of about `long` bytes.
@@ -69,7 +73,7 @@ fn calls(text: &str) -> Vec<(&'static str, u128)> {
     let mut time = |name: &'static str, run: &dyn Fn() -> usize| {
         let start = Instant::now();
         let result = run();
-        println!("{name:31}{:>9}{:>10.2} ms  {result}", text.len(), start.elapsed().as_secs_f64() * 1e3);
+        println!("{name:36}{:>9}{:>10.2} ms  {result}", text.len(), start.elapsed().as_secs_f64() * 1e3);
         out.push((name, start.elapsed().as_millis()));
     };
     time("matches of a", &|| regex("a").matches(text).count());
@@ -79,6 +83,8 @@ fn calls(text: &str) -> Vec<(&'static str, u128)> {
     time("replace by $`", &|| regex("a").replace_all(text, "$`").map_or(0, |it| it.len()));
     time("replace by 1000 empty groups", &|| regex("()a").replace_all(text, &"$1".repeat(1000)).map_or(0, |it| it.len()));
     time("replace by a name of 5000", &|| regex(&format!("{names}a")).replace_all("aaaa", &"$<a04999>".repeat(1000)).map_or(0, |it| it.len()));
+    let one_of_many = format!("{many}(?<a>a)");
+    time("replace by it 1000 times", &|| regex(&one_of_many).replace_all(text, &"$<a>".repeat(1000)).map_or(0, |it| it.len()));
     time("replace by $<$<$<", &|| regex("(?<a>b)").replace_all("b", &"$<".repeat(text.len())).map_or(0, |it| it.len()));
     time("replace by names not there", &|| regex(&names).replace_all("b", &"$<nope>".repeat(text.len())).map_or(0, |it| it.len()));
     time("replace by one of 2000 of a name", &|| regex(&format!("{many}(?<a>a)")).replace_all(text, "$<a>").map_or(0, |it| it.len()));
@@ -94,7 +100,7 @@ pub fn times(tally: &mut Tally) {
             let result = Regex::new(&pattern, flags);
             let took = start.elapsed();
             let result = result.err().map_or("compiled".to_string(), |error| error.to_string());
-            println!("{name:28}{flags:3}{:>9}{:>10.2} ms  {result}", pattern.len(), took.as_secs_f64() * 1e3);
+            println!("{name:33}{flags:3}{:>9}{:>10.2} ms  {result}", pattern.len(), took.as_secs_f64() * 1e3);
             tally.check("hard patterns", took.as_millis() < COMPILING, || format!("{name} of {n}"));
         }
     }
@@ -104,7 +110,7 @@ pub fn times(tally: &mut Tally) {
             let start = Instant::now();
             let result = regex.is_match(&text);
             let took = start.elapsed();
-            println!("{name:28}{flags:3}{:>9}{:>10.2} ms  {result:?}", text.len(), took.as_secs_f64() * 1e3);
+            println!("{name:33}{flags:3}{:>9}{:>10.2} ms  {result:?}", text.len(), took.as_secs_f64() * 1e3);
             tally.check("hard searches", took.as_millis() < SEARCHING, || format!("{name} of {long}"));
         }
         for (name, took) in calls(&"a".repeat(long)) {

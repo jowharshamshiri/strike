@@ -853,6 +853,10 @@ fn a_replacement_stops_at_its_memory() {
     // Parts that are empty take steps.
     let empty = regex("()a", "").with_limits(Limits::new().steps(200_000));
     assert!(empty.replace_all(&text, &"$1".repeat(1_000)) == Err(SearchError::TooManySteps));
+    // A name of many groups takes a step for each.
+    let names = regex(&["(?<a>b)|".repeat(1_000).as_str(), "(?<a>a)"].concat(), "").with_limits(Limits::new().steps(50_000));
+    assert!(names.replace_all("a", &"$<a>".repeat(10)).unwrap() == "aaaaaaaaaa");
+    assert!(names.replace_all("a", &"$<a>".repeat(100)) == Err(SearchError::TooManySteps));
 }
 
 #[test]
@@ -874,6 +878,20 @@ fn programs_have_a_limit() {
     assert!(error(&"a".repeat(1_000_001), "").unwrap().problem() == Problem::TooLarge);
     // Each class holds all letters again.
     assert!(error(&"[\\p{L}a]".repeat(10_000), "u").unwrap().problem() == Problem::TooLarge);
+    // A range that folds into hundreds counts for them, a property too.
+    assert!(error(&["[", &"\0-\u{10ffff}".repeat(10_000), "]"].concat(), "iv").unwrap().problem() == Problem::TooLarge);
+    assert!(error(&["[", &"\\p{Any}".repeat(10_000), "]"].concat(), "iv").unwrap().problem() == Problem::TooLarge);
+    assert!(error(&["[", &"\0-\u{10ffff}".repeat(10_000), "]"].concat(), "v").is_none());
+    // Strings count again for each class around them.
+    let nested = |strings: &str| ["[".repeat(500).as_str(), "\\q{", strings, "}", &"]".repeat(500)].concat();
+    assert!(error(&nested("ab|cd"), "v").is_none());
+    let mut many = String::from("ab");
+    for c in '\u{4e00}'..'\u{5200}' {
+        many.push('|');
+        many.push(c);
+        many.push(c);
+    }
+    assert!(error(&nested(&many), "v").unwrap().problem() == Problem::TooLarge);
     // An escape on its own is kept once.
     assert!(error(&"\\p{RGI_Emoji}\\p{L}".repeat(10_000), "iv").is_none());
 }

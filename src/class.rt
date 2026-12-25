@@ -121,15 +121,22 @@ fn read_escape(p: &mut Parser, pattern: &[u32], start: usize) -> Result<(Escape,
     }
 }
 
+/// What a set counts for: its ranges, its strings, and their characters.
+fn size_of(value: &ClassValue) -> usize {
+    let mut size = value.chars.len();
+    for string in &value.strings {
+        size = size.saturating_add(string.len()).saturating_add(1);
+    }
+    size
+}
+
 /// The set of a property before case is ignored; `at` is where its `\` is.
 fn property_value(p: &mut Parser, property: Property, at: usize) -> Result<ClassValue, PatternError> {
     let Some(chars) = property_set(property) else { return fail(at, Problem::Internal) };
     let Some(strings) = property_strings(property) else { return fail(at, Problem::Internal) };
-    let mut size = chars.len();
-    for string in &strings {
-        size = size.saturating_add(string.len());
-    }
-    grow(p, size, at)?;
+    let value = ClassValue { chars, strings };
+    grow(p, size_of(&value), at)?;
+    let ClassValue { chars, strings } = value;
     Ok(normalize(chars, strings))
 }
 
@@ -148,7 +155,14 @@ fn escape_set(p: &mut Parser, mode: Mode, escape: Escape, negated: bool, at: usi
         Escape::Words => maybe_fold(chars_only(word_characters(p, mode)), p.sets, mode.ignore_case),
         // A lone General_Category value is the one set that MaybeSimpleCaseFolding does not apply to.
         Escape::Property(Property::Category(i), true) => property_value(p, Property::Category(i), at)?,
-        Escape::Property(property, _) => maybe_fold(property_value(p, property, at)?, p.sets, mode.ignore_case),
+        Escape::Property(property, _) => {
+            let value = property_value(p, property, at)?;
+            let before = value.chars.len();
+            let value = maybe_fold(value, p.sets, mode.ignore_case);
+            // Folding can make some hundreds of ranges out of one, as of `Any`.
+            grow(p, value.chars.len().saturating_sub(before), at)?;
+            value
+        }
     };
     if negated {
         let complement = complement_of(p, mode, &value.chars);
@@ -495,7 +509,10 @@ fn class_set_range(p: &mut Parser, pattern: &[u32], mode: Mode, low: u32) -> Res
     if low > high {
         return fail(dash, Problem::ClassRangeOutOfOrder);
     }
-    Ok(maybe_fold(chars_only(single(low, high)), p.sets, mode.ignore_case))
+    let value = maybe_fold(chars_only(single(low, high)), p.sets, mode.ignore_case);
+    // Folding can make some hundreds of ranges out of one.
+    grow(p, value.chars.len(), dash)?;
+    Ok(value)
 }
 
 /// Whether a single `-` (a range, not the `--` operator) is at `at`.
@@ -614,7 +631,8 @@ fn class_set(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<(ClassValue,
             let Some(around) = outer.pop() else { return Ok((value, negated)) };
             open = around;
             let value = if negated { chars_only(complement_of(p, mode, &value.chars)) } else { value };
-            grow(p, value.chars.len(), start)?;
+            // The class around it takes all this in again.
+            grow(p, size_of(&value), start)?;
             add_operand(&mut open, value, may_contain);
             next = Next::Operator;
             progressed(p, pattern, before)?;

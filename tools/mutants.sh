@@ -173,7 +173,7 @@ mutant set-syntax set_notation class.rt 'if is_class_set_syntax(unit) || ' 'if '
 mutant set-range set_notation class.rt '    if low > high {
         return fail(dash, Problem::ClassRangeOutOfOrder);
     }
-    Ok(maybe_fold' '    Ok(maybe_fold'
+    let value = maybe_fold(chars_only(single(low' '    let value = maybe_fold(chars_only(single(low'
 mutant nesting-classes nesting_has_a_limit class.rt 'if outer.len() >= MAX_NESTING {' 'if outer.len() > MAX_NESTING {'
 mutant strings-longest class_strings class.rt 'let shortness = 0xffff_ffff - (string.len() as u64).min(0xffff_ffff);' 'let shortness = string.len() as u64;'
 mutant strings-key class_strings class.rt 'let key = if backward { string.last() } else { string.first() };' 'let key = string.first();'
@@ -263,7 +263,14 @@ mutant limit-memory a_replacement_stops_at_its_memory limits.rt '            Som
             None => length.saturating_add(MEMORY),' '            Some(_) => length.saturating_add(MEMORY),
             None => length.saturating_add(MEMORY),'
 mutant default-steps default_limits limits.rt 'None => (length as u64).saturating_mul(STEPS_FOR_A_BYTE).saturating_add(STEPS),' 'None => 100,'
-mutant steps-parts a_replacement_stops_at_its_memory replace.rt '        *steps -= 1;
+mutant size-ranges programs_have_a_limit class.rt '    grow(p, value.chars.len(), dash)?;
+' ''
+mutant size-properties programs_have_a_limit class.rt '            grow(p, value.chars.len().saturating_sub(before), at)?;
+' ''
+mutant size-nested-strings programs_have_a_limit class.rt '        size = size.saturating_add(string.len()).saturating_add(1);
+' ''
+mutant steps-names a_replacement_stops_at_its_memory replace.rt 'found.groups_named(*index).saturating_add(1)' '1'
+mutant steps-parts a_replacement_stops_at_its_memory replace.rt '        *steps -= cost as u64;
 ' ''
 
 # Searching, replacing and splitting.

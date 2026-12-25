@@ -248,6 +248,7 @@ fn lookahead() {
     // One that has matched is not entered again, also not inside another.
     assert!(same(&search(b"(?=(?=(a+))a*b\\1).", b"", b"baaabac").unwrap(), &[(3, 4), (3, 4)]));
     assert!(search(b"^(?=(?=(a+?))\\1b).", b"", b"aab").is_none());
+    assert!(search(b"^(?=(?=((?:a|aa)))\\1b).", b"", b"aab").is_none());
 }
 
 #[test]

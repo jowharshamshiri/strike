@@ -1,0 +1,15 @@
+-- Copyright 2026 The strike contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The matches that are left are in the same text.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.limits.crate.given use after_each-given
+from RattleGenerated.Prelude use ◌≡◌
+
+abbrev pub after_each {𝓁} : after_each-given {𝓁, _}
+after_each = record {
+  loop-found = λ now. now.found-iterator.text.now ≡ now.text.now;
+}

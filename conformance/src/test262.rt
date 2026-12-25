@@ -1,0 +1,251 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The cases of Test262 on regular expressions, but for those that are about RegExp objects.
+
+use crate::Tally;
+use diamondback::{Kind, Step, parse_script};
+use std::path::Path;
+use strike::{Regex, utf16};
+
+const MEMORY: usize = 1 << 31;
+
+pub const SHARES: usize = 4;
+
+/// All files below a folder, in order.
+fn files(folder: &Path) -> Vec<std::path::PathBuf> {
+    let mut entries: Vec<_> = std::fs::read_dir(folder).expect("a folder").map(|it| it.unwrap().path()).collect();
+    entries.sort();
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.is_dir() {
+            out.extend(files(&entry));
+        } else {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// The patterns and flags of the literals of a source, in order.
+fn literals(source: &str) -> Option<Vec<(String, String)>> {
+    let tree = parse_script(source.as_bytes()).ok()?;
+    let mut out = Vec::new();
+    for step in tree.root().walk() {
+        if let Step::Enter(node) = step {
+            if let Kind::RegExp { pattern, flags } = node.kind() {
+                out.push((source[pattern.start..pattern.end].to_string(), source[flags.start..flags.end].to_string()));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The flags that a pattern has, without those of objects.
+fn of_pattern(flags: &str) -> String {
+    flags.chars().filter(|c| !"dgy".contains(*c)).collect()
+}
+
+fn units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+/// The files that must not parse, each for the one literal that it has. Those that diamondback refuses are wrong in their flags, or
+/// in where the literal ends.
+pub fn refused(tally: &mut Tally, data: &str) {
+    for folder in ["test/language/literals/regexp", "test/annexB/language/literals/regexp"] {
+        for file in files(&Path::new(data).join("test262").join(folder)) {
+            let source = std::fs::read_to_string(&file).unwrap();
+            let name = file.file_name().unwrap().to_string_lossy().to_string();
+            let is_negative = source.contains("phase: parse");
+            let Some(found) = literals(&source) else {
+                tally.check("Test262: files that the parser of JavaScript refuses", is_negative, || name.clone());
+                continue;
+            };
+            if is_negative {
+                let [(pattern, flags)] = found.as_slice() else { panic!("{name}: not one literal") };
+                let flags = of_pattern(flags);
+                let is_right = Regex::new(pattern, &flags).is_err() && utf16::Regex::new(&units(pattern), &flags).is_err();
+                tally.check("Test262: patterns that must be refused", is_right, || format!("{name}: /{pattern}/{flags}"));
+            } else {
+                for (pattern, flags) in found {
+                    let flags = of_pattern(&flags);
+                    // These are of a proposal.
+                    if name.contains("buffer-boundar") {
+                        continue;
+                    }
+                    let is_right = Regex::new(&pattern, &flags).is_ok() && utf16::Regex::new(&units(&pattern), &flags).is_ok();
+                    tally.check("Test262: patterns that must be taken", is_right, || format!("{name}: /{pattern}/{flags}"));
+                }
+            }
+        }
+    }
+}
+
+/// The lists of a generated file that a pattern is tried on.
+#[derive(Clone, Copy, PartialEq)]
+enum List {
+    None,
+    LoneCodePoints,
+    Ranges,
+    Matching,
+    NotMatching,
+}
+
+fn push_code(text: &mut Vec<u16>, code: u32) {
+    match char::from_u32(code) {
+        Some(c) => text.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+        None => text.push(code as u16),
+    }
+}
+
+fn is_match(pattern: &str, flags: &str, text: &[u16]) -> bool {
+    let regex = utf16::Regex::new(&units(pattern), &of_pattern(flags)).expect("a valid pattern");
+    regex.find_at(text, 0, &mut (1 << 40), MEMORY).unwrap().is_some()
+}
+
+/// The files that hold lists of characters or strings, and patterns that match all of a list or none: one of `SHARES` shares of them.
+pub fn generated<const SHARE: usize>(tally: &mut Tally, data: &str) {
+    for folder in ["property-escapes", "unicodeSets"] {
+        let all = files(&Path::new(data).join("test262/test/built-ins/RegExp").join(folder).join("generated"));
+        for file in all.into_iter().skip(SHARE).step_by(SHARES) {
+            let source = std::fs::read_to_string(&file).unwrap();
+            let name = file.file_name().unwrap().to_string_lossy().to_string();
+            if source.contains("phase: parse") {
+                for (pattern, flags) in literals(&source).expect("JavaScript") {
+                    let is_right = Regex::new(&pattern, &flags).is_err();
+                    tally.check("Test262: patterns that must be refused", is_right, || format!("{name}: /{pattern}/{flags}"));
+                }
+                continue;
+            }
+            let tree = parse_script(source.as_bytes()).expect("JavaScript");
+            let mut list = List::None;
+            let mut numbers: Vec<u32> = Vec::new();
+            let mut text: Vec<u16> = Vec::new();
+            // Of a call with strings: its pattern, and each string with whether it matches.
+            let mut own: Option<(String, String)> = None;
+            let mut strings: Vec<(Vec<u16>, bool)> = Vec::new();
+            for step in tree.root().walk() {
+                let Step::Enter(node) = step else { continue };
+                match node.kind() {
+                    Kind::Property { key, .. } => {
+                        if let Kind::Identifier(key) = key.kind() {
+                            list = match key {
+                                "loneCodePoints" => List::LoneCodePoints,
+                                "ranges" => List::Ranges,
+                                "matchStrings" => List::Matching,
+                                "nonMatchStrings" => List::NotMatching,
+                                _ => List::None,
+                            };
+                            if list == List::LoneCodePoints {
+                                text.clear();
+                            }
+                        }
+                    }
+                    Kind::Number(value) => match list {
+                        List::LoneCodePoints => push_code(&mut text, value as u32),
+                        List::Ranges => {
+                            numbers.push(value as u32);
+                            if let [first, last] = numbers.as_slice() {
+                                for code in *first..=*last {
+                                    push_code(&mut text, code);
+                                }
+                                numbers.clear();
+                            }
+                        }
+                        _ => {}
+                    },
+                    Kind::String(value) => match list {
+                        List::Matching => strings.push((value.to_vec(), true)),
+                        List::NotMatching => strings.push((value.to_vec(), false)),
+                        _ => {}
+                    },
+                    Kind::RegExp { pattern, flags } => {
+                        let (pattern, flags) = (&source[pattern.start..pattern.end], &source[flags.start..flags.end]);
+                        if !pattern.starts_with('^') {
+                            // Any.js asks as well whether an empty text has a character that is not one.
+                            let is_right = !is_match(pattern, flags, &[]);
+                            tally.check("Test262: patterns on a list of characters", is_right, || format!("{name}: /{pattern}/{flags}"));
+                        } else if list == List::Ranges || list == List::LoneCodePoints {
+                            let is_right = is_match(pattern, flags, &text);
+                            tally.check("Test262: patterns on a list of characters", is_right, || format!("{name}: /{pattern}/{flags}"));
+                        } else {
+                            own = Some((pattern.to_string(), flags.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((pattern, flags)) = own {
+                // Those that must not match do so together, so that a single one may.
+                let none: Vec<u16> = strings.iter().filter(|it| !it.1).flat_map(|it| it.0.iter().copied()).collect();
+                let has_none = strings.iter().all(|it| it.1) || !is_match(&pattern, &flags, &none)
+                    || strings.iter().all(|it| it.1 || !is_match(&pattern, &flags, &it.0));
+                tally.check("Test262: strings of a list", has_none, || format!("{name}: none of the others"));
+                for (string, _) in strings.iter().filter(|it| it.1) {
+                    let is_right = is_match(&pattern, &flags, string);
+                    tally.check("Test262: strings of a list", is_right, || format!("{name}: {:?}", String::from_utf16_lossy(string)));
+                }
+            }
+        }
+    }
+}
+
+/// Text of matches.txt: `\` and four digits are a code unit.
+fn unwritten(text: &str) -> Vec<u16> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'\\' {
+            out.push(u16::from_str_radix(&text[at + 1..at + 5], 16).expect("four digits"));
+            at += 5;
+        } else {
+            out.push(bytes[at] as u16);
+            at += 1;
+        }
+    }
+    out
+}
+
+type Groups = Vec<Option<(usize, usize)>>;
+
+/// The matches that V8 made in the files that are programs.
+pub fn matches(tally: &mut Tally, file: &str) {
+    for line in std::fs::read_to_string(file).expect(file).lines() {
+        let [pattern, flags, how, start, text, result] = line.split('\t').collect::<Vec<_>>()[..] else { panic!("{line}") };
+        let (pattern, text) = (unwritten(pattern), unwritten(text));
+        let start: usize = start.parse().unwrap();
+        let expected: Option<Groups> = (result != "none").then(|| {
+            result.split(' ').map(|it| it.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).collect()
+        });
+        let regex = match utf16::Regex::new(&pattern, flags) {
+            Ok(regex) => regex,
+            Err(error) => {
+                tally.check("Test262: matches", false, || format!("{line}: {error}"));
+                continue;
+            }
+        };
+        let mut steps = 100_000_000;
+        let found =
+            if how == "at" { regex.match_at(&text, start, &mut steps, MEMORY) } else { regex.find_at(&text, start, &mut steps, MEMORY) };
+        tally.check("Test262: matches", found.as_ref() == Ok(&expected), || format!("{line}: {found:?}"));
+
+        // The same on a `&str`, if there is one, and if characters are the same there.
+        let (Ok(pattern), Ok(string)) = (String::from_utf16(&pattern), String::from_utf16(&text)) else { continue };
+        let is_pair = |c: char| c > '\u{ffff}';
+        let has_code_points = flags.contains(['u', 'v']);
+        if how == "at" || (!has_code_points && (string.contains(is_pair) || pattern.contains(is_pair) || pattern.contains("\\u"))) {
+            continue;
+        }
+        if start < text.len() && (0xdc00..0xe000).contains(&text[start]) {
+            continue;
+        }
+        let byte = |unit: usize| String::from_utf16(&text[..unit]).expect("whole characters").len();
+        let expected: Option<Groups> = expected.map(|all| all.into_iter().map(|it| it.map(|(a, b)| (byte(a), byte(b)))).collect());
+        let regex = Regex::new(&pattern, flags).expect("what UTF-16 takes");
+        let found: Option<Groups> =
+            regex.find_at(&string, byte(start)).unwrap().map(|it| (0..=regex.group_count()).map(|n| it.group_range(n)).collect());
+        tally.check("Test262: matches on a &str", found == expected, || format!("{line}: {found:?}"));
+    }
+}

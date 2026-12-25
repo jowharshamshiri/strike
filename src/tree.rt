@@ -1,0 +1,758 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The nesting productions of the pattern grammar (§22.2.1 and Annex B.1.2): Disjunction, Alternative, Term, Atom and groups.
+//! A pattern is first read into a tree, whose nodes are in one list and name each other by index, and then written as a
+//! program (§22.2.2). Groups that are open, and parts that are still to be written, are kept in lists, so nothing calls itself.
+//!
+//! An Alternative inside a lookbehind has its Terms in reverse order, since it matches backward (§22.2.2.3 MatchSequence).
+
+use crate::MAX_NESTING;
+use crate::class::{class, dot, escape_kind, is_class_escape};
+use crate::error::{PatternError, PatternProblem as Problem};
+use crate::program::{Fold, Inst, Name, Program, Reference};
+use crate::read::{
+    Mode, NamedGroup, Parser, PendingRef, Quantifier, braces_at, char_at, char_inst, character_escape, decimal, eat, fail,
+    fold_of, group_name, grow, is_ascii_letter, peek, plus, progressed, quantifier, scan, skip,
+};
+
+/// No node, or no place.
+const NONE: usize = usize::MAX;
+
+/// A node of the tree: what it is, and the one after it in its list.
+#[derive(Clone, Copy)]
+pub(crate) struct Node {
+    kind: Kind,
+    next: usize,
+}
+
+/// What a node of the tree is. A body or a first item is the index of its node, or `NONE`.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    /// One instruction.
+    One(Inst),
+    /// The strings of `list`, then the characters of `set`, then the empty string if `empty`.
+    Strings { list: usize, fold: Fold, backward: bool, empty: bool, set: Inst },
+    /// Alternatives in turn (MatchTwoAlternatives).
+    Choice { first: usize },
+    /// Terms in the order in which they are matched.
+    Sequence { first: usize },
+    Capture { group: usize, backward: bool, body: usize },
+    Look { negative: bool, body: usize },
+    /// A quantifier (RepeatMatcher, §22.2.2.3.1): each iteration first sets the groups that the body holds, `first` to
+    /// `first + count - 1`, to undefined.
+    Repeat { register: usize, min: u64, max: u64, greedy: bool, first: usize, count: usize, body: usize },
+    /// Nothing: an atom that is repeated 0 times.
+    Nothing,
+}
+
+/// An alternative of a disjunction: which one, and the place that the disjunction itself is in. Two groups that are in different
+/// alternatives of one disjunction never both take part in a match (MightBothParticipate, §22.2.1.2).
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    parent: usize,
+    depth: usize,
+    /// Where the disjunction starts, which no other starts at.
+    disjunction: usize,
+    alternative: usize,
+}
+
+/// What a disjunction that is being read is the contents of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    Whole,
+    /// `(?:` or modifiers.
+    Plain,
+    Capture(usize),
+    Ahead { negative: bool },
+    Behind { negative: bool },
+}
+
+/// A disjunction that is being read.
+#[derive(Clone, Copy)]
+struct Open {
+    opener: Opener,
+    /// Where its `(` is.
+    start: usize,
+    /// How its contents compile.
+    mode: Mode,
+    /// How many groups were open before it, itself not among them.
+    groups_before: usize,
+    /// Its place, by the alternative that is being read.
+    place: usize,
+    first_alternative: usize,
+    last_alternative: usize,
+    first_term: usize,
+    last_term: usize,
+}
+
+fn add_node(p: &mut Parser, kind: Kind) -> usize {
+    let index = p.nodes.len();
+    p.nodes.push(Node { kind, next: NONE });
+    index
+}
+
+fn set_next(p: &mut Parser, node: usize, next: usize) {
+    if let Some(slot) = p.nodes.get_mut(node) {
+        slot.next = next;
+    }
+}
+
+/// The disjunction that starts at `p.at`.
+fn open(p: &mut Parser, opener: Opener, start: usize, mode: Mode, groups_before: usize, parent: usize) -> Open {
+    let depth = match p.places.get(parent) {
+        Some(place) => place.depth.saturating_add(1),
+        None => 0,
+    };
+    let place = p.places.len();
+    p.places.push(Place { parent, depth, disjunction: p.at, alternative: 0 });
+    Open {
+        opener,
+        start,
+        mode,
+        groups_before,
+        place,
+        first_alternative: NONE,
+        last_alternative: NONE,
+        first_term: NONE,
+        last_term: NONE,
+    }
+}
+
+/// Puts a term into the alternative that is being read: at its end, or first if it matches backward.
+fn add_term(p: &mut Parser, open: &mut Open, kind: Kind) {
+    let node = add_node(p, kind);
+    if open.first_term == NONE {
+        open.first_term = node;
+        open.last_term = node;
+    } else if open.mode.backward {
+        set_next(p, node, open.first_term);
+        open.first_term = node;
+    } else {
+        set_next(p, open.last_term, node);
+        open.last_term = node;
+    }
+}
+
+/// Ends the alternative that is being read.
+fn end_alternative(p: &mut Parser, open: &mut Open) -> Result<(), PatternError> {
+    grow(p, 2, p.at)?;
+    let node = add_node(p, Kind::Sequence { first: open.first_term });
+    open.first_term = NONE;
+    open.last_term = NONE;
+    if open.first_alternative == NONE {
+        open.first_alternative = node;
+    } else {
+        set_next(p, open.last_alternative, node);
+    }
+    open.last_alternative = node;
+    Ok(())
+}
+
+/// Moves past a `|`.
+fn next_alternative(p: &mut Parser, open: &mut Open) -> Result<(), PatternError> {
+    end_alternative(p, open)?;
+    skip(p, 1);
+    if let Some(&place) = p.places.get(open.place) {
+        open.place = p.places.len();
+        p.places.push(Place { alternative: place.alternative.saturating_add(1), ..place });
+    }
+    Ok(())
+}
+
+/// Fails if a quantifier follows an assertion that cannot be quantified.
+fn assertion_end(p: &Parser, pattern: &[u32]) -> Result<(), PatternError> {
+    let unit = peek(pattern, p.at);
+    if unit == 0x2a || unit == 0x2b || unit == 0x3f || braces_at(pattern, p.at) {
+        return fail(p.at, Problem::NothingToRepeat);
+    }
+    Ok(())
+}
+
+/// `kind`, an Atom (or a QuantifiableAssertion outside Unicode mode) that held the groups after `groups_before`, with the
+/// Quantifier that follows it if there is one.
+fn quantified(p: &mut Parser, pattern: &[u32], kind: Kind, groups_before: usize) -> Result<Kind, PatternError> {
+    let Some(Quantifier { min, max, greedy }) = quantifier(p, pattern)? else { return Ok(kind) };
+    if max == 0 {
+        return Ok(Kind::Nothing);
+    }
+    grow(p, 5, p.at)?;
+    let register = p.registers;
+    p.registers = register.saturating_add(1);
+    let first = groups_before.saturating_add(1);
+    let count = p.groups.saturating_sub(groups_before);
+    let body = add_node(p, kind);
+    Ok(Kind::Repeat { register, min, max, greedy, first, count, body })
+}
+
+/// Reads the `)` of `open` and what may follow it: the group as a term.
+fn close(p: &mut Parser, pattern: &[u32], open: Open) -> Result<Kind, PatternError> {
+    let mut open = open;
+    end_alternative(p, &mut open)?;
+    skip(p, 1);
+    let body = Kind::Choice { first: open.first_alternative };
+    let kind = match open.opener {
+        Opener::Whole => return fail(p.at, Problem::Internal),
+        Opener::Plain => body,
+        Opener::Capture(group) => Kind::Capture { group, backward: open.mode.backward, body: add_node(p, body) },
+        Opener::Ahead { negative } => {
+            let look = Kind::Look { negative, body: add_node(p, body) };
+            if p.unicode {
+                assertion_end(p, pattern)?;
+                return Ok(look);
+            }
+            // Annex B.1.2: QuantifiableAssertion.
+            look
+        }
+        Opener::Behind { negative } => {
+            assertion_end(p, pattern)?;
+            return Ok(Kind::Look { negative, body: add_node(p, body) });
+        }
+    };
+    quantified(p, pattern, kind, open.groups_before)
+}
+
+/// A `(` at `p.at` and what says of which kind the group is. `outer` is the disjunction that it is in.
+fn group(p: &mut Parser, pattern: &[u32], outer: Open) -> Result<Open, PatternError> {
+    let start = p.at;
+    let mode = outer.mode;
+    let groups_before = p.groups;
+    grow(p, 2, start)?;
+    if peek(pattern, plus(start, 1)) == 0x3f {
+        let third = peek(pattern, plus(start, 2));
+        if third == 0x3d || third == 0x21 {
+            skip(p, 3);
+            let inner = Mode { backward: false, ..mode };
+            return Ok(open(p, Opener::Ahead { negative: third == 0x21 }, start, inner, groups_before, outer.place));
+        }
+        let fourth = peek(pattern, plus(start, 3));
+        if third == 0x3c && (fourth == 0x3d || fourth == 0x21) {
+            skip(p, 4);
+            let inner = Mode { backward: true, ..mode };
+            return Ok(open(p, Opener::Behind { negative: fourth == 0x21 }, start, inner, groups_before, outer.place));
+        }
+        if third != 0x3c {
+            skip(p, 2);
+            let inner = modifiers(p, pattern, mode, start)?;
+            return Ok(open(p, Opener::Plain, start, inner, groups_before, outer.place));
+        }
+        skip(p, 3);
+        let name = group_name(p, pattern)?;
+        p.named_groups.push(NamedGroup { name, group: groups_before.saturating_add(1), place: outer.place, at: start });
+    } else {
+        skip(p, 1);
+    }
+    let number = groups_before.saturating_add(1);
+    p.groups = number;
+    Ok(open(p, Opener::Capture(number), start, mode, groups_before, outer.place))
+}
+
+/// The flags of one RegularExpressionModifiers.
+#[derive(Clone, Copy)]
+struct Modifiers {
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+}
+
+/// RegularExpressionModifiers at `p.at`: each of `i`, `m` and `s` at most once (§22.2.1.1). `start` is the group's
+/// `(`.
+fn modifier_letters(p: &mut Parser, pattern: &[u32], start: usize) -> Result<Modifiers, PatternError> {
+    let mut found = Modifiers { ignore_case: false, multiline: false, dot_all: false };
+    let mut count: u32 = 0;
+    while count < 4 {
+        let unit = peek(pattern, p.at);
+        if unit == 0x69 {
+            if found.ignore_case {
+                return fail(start, Problem::InvalidModifiers);
+            }
+            found.ignore_case = true;
+        } else if unit == 0x6d {
+            if found.multiline {
+                return fail(start, Problem::InvalidModifiers);
+            }
+            found.multiline = true;
+        } else if unit == 0x73 {
+            if found.dot_all {
+                return fail(start, Problem::InvalidModifiers);
+            }
+            found.dot_all = true;
+        } else {
+            return Ok(found);
+        }
+        skip(p, 1);
+        count += 1;
+    }
+    fail(start, Problem::InvalidModifiers)
+}
+
+/// After `(?`, at `p.at`: `:`, or modifiers to add, an optional `-` and modifiers to remove, then `:`. Returns the
+/// mode of the group's contents (UpdateModifiers, §22.2.2.6). `start` is the group's `(`.
+fn modifiers(p: &mut Parser, pattern: &[u32], mode: Mode, start: usize) -> Result<Mode, PatternError> {
+    let add = modifier_letters(p, pattern, start)?;
+    let dash = eat(p, pattern, 0x2d);
+    let remove = if dash {
+        modifier_letters(p, pattern, start)?
+    } else {
+        Modifiers { ignore_case: false, multiline: false, dot_all: false }
+    };
+    if !eat(p, pattern, 0x3a) {
+        return fail(start, Problem::InvalidGroup);
+    }
+    let added = add.ignore_case || add.multiline || add.dot_all;
+    let removed = remove.ignore_case || remove.multiline || remove.dot_all;
+    if dash && !added && !removed {
+        return fail(start, Problem::InvalidModifiers);
+    }
+    if (add.ignore_case && remove.ignore_case) || (add.multiline && remove.multiline)
+        || (add.dot_all && remove.dot_all)
+    {
+        return fail(start, Problem::InvalidModifiers);
+    }
+    let ignore_case = if remove.ignore_case { false } else { add.ignore_case || mode.ignore_case };
+    let multiline = if remove.multiline { false } else { add.multiline || mode.multiline };
+    let dot_all = if remove.dot_all { false } else { add.dot_all || mode.dot_all };
+    Ok(Mode { ignore_case, multiline, dot_all, backward: mode.backward })
+}
+
+/// Term at `p.at` that is no group: an Assertion, or an Atom with an optional Quantifier.
+fn term(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<Kind, PatternError> {
+    let start = p.at;
+    grow(p, 1, start)?;
+    let unit = peek(pattern, start);
+    let second = peek(pattern, plus(start, 1));
+    if unit == 0x5e {
+        skip(p, 1);
+        assertion_end(p, pattern)?;
+        return Ok(Kind::One(Inst::LineStart { multiline: mode.multiline }));
+    }
+    if unit == 0x24 {
+        skip(p, 1);
+        assertion_end(p, pattern)?;
+        return Ok(Kind::One(Inst::LineEnd { multiline: mode.multiline }));
+    }
+    if unit == 0x5c && (second == 0x62 || second == 0x42) {
+        skip(p, 2);
+        assertion_end(p, pattern)?;
+        return Ok(Kind::One(Inst::WordBoundary { negated: second == 0x42, extra: mode.ignore_case && p.unicode }));
+    }
+    let groups_before = p.groups;
+    let kind = atom(p, pattern, mode)?;
+    quantified(p, pattern, kind, groups_before)
+}
+
+/// Atom (or ExtendedAtom outside Unicode mode) at `p.at` that is no group.
+fn atom(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<Kind, PatternError> {
+    let start = p.at;
+    let unit = peek(pattern, start);
+    if unit == 0x2e {
+        skip(p, 1);
+        return dot(p, mode, start);
+    }
+    if unit == 0x5b {
+        return class(p, pattern, mode);
+    }
+    if unit == 0x5c {
+        return atom_escape(p, pattern, mode);
+    }
+    if unit == 0x2a || unit == 0x2b || unit == 0x3f {
+        return fail(start, Problem::NothingToRepeat);
+    }
+    if unit == 0x7b {
+        if braces_at(pattern, start) {
+            return fail(start, Problem::NothingToRepeat);
+        }
+        if p.unicode {
+            return fail(start, Problem::LoneSyntaxCharacter);
+        }
+    }
+    if (unit == 0x7d || unit == 0x5d) && p.unicode {
+        return fail(start, Problem::LoneSyntaxCharacter);
+    }
+    let Some((code, width)) = char_at(pattern, start, p.by_code_point) else { return fail(start, Problem::Internal) };
+    skip(p, width);
+    Ok(Kind::One(char_inst(p, mode, code)))
+}
+
+/// `\` AtomEscape at `p.at` (outside a class), or under Annex B a lone `\` before a `c` that starts no control
+/// escape.
+fn atom_escape(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<Kind, PatternError> {
+    let start = p.at;
+    skip(p, 1);
+    let unit = peek(pattern, p.at);
+    // DecimalEscape: a back reference; outside Unicode mode only to a group that the pattern has (B.1.2).
+    if unit >= 0x31 && unit <= 0x39 {
+        let digits = p.at;
+        let Some(number) = decimal(p, pattern) else { return fail(start, Problem::Internal) };
+        if number <= p.total_groups as u64 {
+            return Ok(reference(p, mode, Reference::Number(number as usize)));
+        }
+        if p.unicode {
+            return fail(start, Problem::InvalidBackReference);
+        }
+        p.at = digits;
+    }
+    if is_class_escape(p, unit) {
+        return escape_kind(p, pattern, mode, start);
+    }
+    if unit == 0x6b && p.named {
+        skip(p, 1);
+        if !eat(p, pattern, 0x3c) {
+            return fail(start, Problem::InvalidGroupName);
+        }
+        let name = group_name(p, pattern)?;
+        p.pending.push(PendingRef { name, at: start, list: p.refs.len() });
+        return Ok(reference(p, mode, Reference::Name(NONE)));
+    }
+    if unit == 0x63 && !p.unicode && !is_ascii_letter(peek(pattern, plus(p.at, 1))) {
+        // ExtendedAtom :: `\` [lookahead = c]: the backslash itself, and `c` is read next.
+        return Ok(Kind::One(char_inst(p, mode, 0x5c)));
+    }
+    let code = character_escape(p, pattern, false)?;
+    Ok(Kind::One(char_inst(p, mode, code)))
+}
+
+fn reference(p: &mut Parser, mode: Mode, what: Reference) -> Kind {
+    let list = p.refs.len();
+    p.refs.push(what);
+    Kind::One(Inst::BackReference { list, fold: fold_of(p, mode), backward: mode.backward })
+}
+
+/// Reads the whole pattern, and returns the node of its Disjunction.
+fn read_pattern(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<usize, PatternError> {
+    // The disjunctions around the one that is being read, which is `inner`.
+    let mut outer: Vec<Open> = Vec::new();
+    let mut inner = open(p, Opener::Whole, 0, mode, 0, NONE);
+    'pattern: while p.at < pattern.len() {
+        let before = p.at;
+        let unit = peek(pattern, before);
+        if unit == 0x7c {
+            next_alternative(p, &mut inner)?;
+        } else if unit == 0x29 {
+            let Some(around) = outer.pop() else { return fail(before, Problem::UnmatchedParenthesis) };
+            let kind = close(p, pattern, inner)?;
+            inner = around;
+            add_term(p, &mut inner, kind);
+        } else if unit == 0x28 {
+            if outer.len() >= MAX_NESTING {
+                return fail(before, Problem::TooDeep);
+            }
+            let next = group(p, pattern, inner)?;
+            outer.push(inner);
+            inner = next;
+        } else {
+            let kind = term(p, pattern, inner.mode)?;
+            add_term(p, &mut inner, kind);
+        }
+        progressed(p, pattern, before)?;
+    }
+    if outer.len() > 0 {
+        return fail(inner.start, Problem::UnterminatedGroup);
+    }
+    end_alternative(p, &mut inner)?;
+    Ok(add_node(p, Kind::Choice { first: inner.first_alternative }))
+}
+
+/// Whether two groups can both take part in a match: unless some disjunction holds them in different alternatives
+/// (MightBothParticipate, §22.2.1.2). `a` and `b` are their places.
+fn might_both_participate(places: &[Place], a: usize, b: usize) -> bool {
+    let (Some(&a_place), Some(&b_place)) = (places.get(a), places.get(b)) else { return true };
+    let mut x = a;
+    let mut y = b;
+    let mut x_place = a_place;
+    let mut y_place = b_place;
+    // Goes outward from the deeper one until both are in one disjunction. Two places with one parent are of one disjunction or of
+    // two that stand side by side.
+    let mut left = a_place.depth.saturating_add(b_place.depth).saturating_add(1);
+    'outward: while left > 0 {
+        left -= 1;
+        if x == y {
+            return true;
+        }
+        if x_place.disjunction == y_place.disjunction {
+            return false;
+        }
+        if x_place.depth >= y_place.depth {
+            x = x_place.parent;
+            let Some(&place) = places.get(x) else { return true };
+            x_place = place;
+        } else {
+            y = y_place.parent;
+            let Some(&place) = places.get(y) else { return true };
+            y_place = place;
+        }
+    }
+    true
+}
+
+/// The group names in the order of their text, each with its groups in ascending order. Fails at the first group in the pattern
+/// that can take part in a match together with an earlier one of its name.
+///
+/// It is enough to compare a group with the last one before it of the same name. Say that they are in different alternatives of a
+/// disjunction, and that a third, earlier one can match together with the new one. Were it inside that disjunction, it would be in
+/// an earlier alternative than the new one. So it is outside, and could match together with the last one too, which was refused.
+fn name_table(p: &mut Parser) -> Result<Vec<Name>, PatternError> {
+    let mut groups: Vec<NamedGroup> = Vec::new();
+    std::mem::swap(&mut groups, &mut p.named_groups);
+    groups.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.group.cmp(&b.group)));
+    let mut names: Vec<Name> = Vec::new();
+    let mut wrong: Option<usize> = None;
+    let mut last_place = NONE;
+    for NamedGroup { name, group, place, at } in groups {
+        match names.last_mut() {
+            Some(entry) if entry.name == name => {
+                entry.groups.push(group);
+                if might_both_participate(&p.places, last_place, place) {
+                    wrong = match wrong {
+                        Some(earlier) => Some(earlier.min(at)),
+                        None => Some(at),
+                    };
+                }
+            }
+            _ => {
+                let mut groups = Vec::new();
+                groups.push(group);
+                names.push(Name { name, groups });
+            }
+        }
+        last_place = place;
+    }
+    match wrong {
+        Some(at) => fail(at, Problem::DuplicateGroupName),
+        None => Ok(names),
+    }
+}
+
+/// Gives each `\k<name>` its name (GroupSpecifiersThatMatch, §22.2.1.1), failing for the first one that no group has.
+fn resolve_references(p: &mut Parser, names: &[Name]) -> Result<(), PatternError> {
+    for pending in &p.pending {
+        let Ok(found) = names.binary_search_by(|it| it.name.cmp(&pending.name)) else {
+            return fail(pending.at, Problem::UndefinedGroupName);
+        };
+        if let Some(slot) = p.refs.get_mut(pending.list) {
+            *slot = Reference::Name(found);
+        }
+    }
+    Ok(())
+}
+
+/// A part of the program that is still to be written, or a jump over what has been written since.
+#[derive(Clone, Copy)]
+enum Task {
+    /// A node, and then those after it in its list.
+    List(usize),
+    Node(usize),
+    /// The alternatives of a disjunction from this one on.
+    Alternatives(usize),
+    /// The alternative whose `Split` is at `split` has been written, and `next` is the one after it.
+    EndAlternative { split: usize, next: usize },
+    /// A disjunction whose alternatives but the last end with jumps, at the places in `jumps` from `base` on.
+    EndChoice { base: usize },
+    Write(Inst),
+    EndLook { start: usize, negative: bool },
+    EndRepeat { check: usize, register: usize, min: u64, max: u64, greedy: bool },
+}
+
+/// How far `to` is ahead of `from`.
+fn distance(from: usize, to: usize) -> usize {
+    to.saturating_sub(from)
+}
+
+/// Writes the tree under `root` as instructions.
+fn write_program(nodes: &[Node], root: usize) -> Option<Vec<Inst>> {
+    let mut code: Vec<Inst> = Vec::new();
+    let mut jumps: Vec<usize> = Vec::new();
+    let mut tasks: Vec<Task> = Vec::new();
+    tasks.push(Task::Write(Inst::Match));
+    tasks.push(Task::Node(root));
+    // Each node makes at most five tasks: its place in a list, itself, its body, what ends it, and what ends it as an alternative.
+    let mut left = nodes.len().saturating_mul(5).saturating_add(8);
+    'tasks: while left > 0 {
+        left -= 1;
+        let Some(task) = tasks.pop() else { return Some(code) };
+        match task {
+            Task::List(node) => {
+                if let Some(&Node { kind: _, next }) = nodes.get(node) {
+                    tasks.push(Task::List(next));
+                    tasks.push(Task::Node(node));
+                }
+            }
+            Task::Write(inst) => code.push(inst),
+            Task::Node(node) => {
+                let &Node { kind, next: _ } = nodes.get(node)?;
+                write_node(&mut code, &mut tasks, jumps.len(), kind);
+            }
+            Task::Alternatives(node) => {
+                let &Node { kind: _, next } = nodes.get(node)?;
+                if next < nodes.len() {
+                    tasks.push(Task::EndAlternative { split: code.len(), next });
+                    code.push(Inst::Split { ahead: 0 });
+                }
+                tasks.push(Task::Node(node));
+            }
+            Task::EndAlternative { split, next } => {
+                jumps.push(code.len());
+                code.push(Inst::Jump { ahead: 0 });
+                let ahead = distance(split, code.len());
+                if let Some(slot) = code.get_mut(split) {
+                    *slot = Inst::Split { ahead };
+                }
+                tasks.push(Task::Alternatives(next));
+            }
+            Task::EndChoice { base } => {
+                let end = code.len();
+                'jumps: while jumps.len() > base {
+                    let Some(jump) = jumps.pop() else { break };
+                    if let Some(slot) = code.get_mut(jump) {
+                        *slot = Inst::Jump { ahead: distance(jump, end) };
+                    }
+                }
+            }
+            Task::EndLook { start, negative } => {
+                code.push(Inst::LookEnd);
+                let ahead = distance(start, code.len());
+                if let Some(slot) = code.get_mut(start) {
+                    *slot = Inst::LookStart { negative, after: ahead };
+                }
+            }
+            Task::EndRepeat { check, register, min, max, greedy } => {
+                code.push(Inst::RepeatEnd { register, min, back: distance(check, code.len()) });
+                let ahead = distance(check, code.len());
+                if let Some(slot) = code.get_mut(check) {
+                    *slot = Inst::RepeatCheck { register, min, max, greedy, exit: ahead };
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Writes the first part of a node, and puts what is left of it on `tasks`, last first. `jumps` is how many jumps are open.
+fn write_node(code: &mut Vec<Inst>, tasks: &mut Vec<Task>, jumps: usize, kind: Kind) {
+    match kind {
+        Kind::One(inst) => code.push(inst),
+        Kind::Strings { list, fold, backward, empty, set } => {
+            code.push(Inst::Strings { list, fold, backward, done: if empty { 3 } else { 2 } });
+            if empty {
+                code.push(Inst::Split { ahead: 2 });
+            }
+            code.push(set);
+        }
+        Kind::Choice { first } => {
+            tasks.push(Task::EndChoice { base: jumps });
+            tasks.push(Task::Alternatives(first));
+        }
+        Kind::Sequence { first } => tasks.push(Task::List(first)),
+        Kind::Capture { group, backward, body } => {
+            code.push(Inst::Open { group, backward });
+            tasks.push(Task::Write(Inst::Close { group, backward }));
+            tasks.push(Task::Node(body));
+        }
+        Kind::Look { negative, body } => {
+            tasks.push(Task::EndLook { start: code.len(), negative });
+            code.push(Inst::LookStart { negative, after: 0 });
+            tasks.push(Task::Node(body));
+        }
+        Kind::Repeat { register, min, max, greedy, first, count, body } => {
+            code.push(Inst::RepeatStart { register });
+            tasks.push(Task::EndRepeat { check: code.len(), register, min, max, greedy });
+            code.push(Inst::RepeatCheck { register, min, max, greedy, exit: 0 });
+            if count > 0 {
+                code.push(Inst::Clear { first, count });
+            }
+            code.push(Inst::Mark { register });
+            tasks.push(Task::Node(body));
+        }
+        Kind::Nothing => {}
+    }
+}
+
+/// The flags of a pattern.
+#[derive(Clone, Copy)]
+pub(crate) struct Flags {
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+    unicode: bool,
+    unicode_sets: bool,
+}
+
+/// The flags that `text` names: each of `i m s u v` at most once, and not both `u` and `v`.
+pub(crate) fn read_flags(text: &str) -> Result<Flags, PatternError> {
+    let mut out = Flags { ignore_case: false, multiline: false, dot_all: false, unicode: false, unicode_sets: false };
+    let mut at: usize = 0;
+    for &byte in text.as_bytes() {
+        let was = match byte {
+            b'i' => std::mem::replace(&mut out.ignore_case, true),
+            b'm' => std::mem::replace(&mut out.multiline, true),
+            b's' => std::mem::replace(&mut out.dot_all, true),
+            b'u' => std::mem::replace(&mut out.unicode, true),
+            b'v' => std::mem::replace(&mut out.unicode_sets, true),
+            b'd' | b'g' | b'y' => return fail(at, Problem::FlagOfObjects),
+            _ => return fail(at, Problem::UnknownFlag),
+        };
+        if was {
+            return fail(at, Problem::DuplicateFlag);
+        }
+        if out.unicode && out.unicode_sets {
+            return fail(at, Problem::UnicodeAndSets);
+        }
+        at = at.saturating_add(1);
+    }
+    Ok(out)
+}
+
+/// Reads `pattern` by the grammar that `flags` select (ParsePattern, §22.2.3.4 and B.1.2: [UnicodeMode] for `u` or
+/// `v`, [UnicodeSetsMode] for `v`, and [NamedCaptureGroups] in Unicode mode or when the pattern has a group name),
+/// applies the early errors of §22.2.1.1 and B.1.2.1, and compiles it. With `for_str` the texts are UTF-8, whose characters are
+/// code points under any flags.
+pub(crate) fn compile(pattern: &[u32], flags: Flags, for_str: bool) -> Result<Program, PatternError> {
+    let unicode = flags.unicode || flags.unicode_sets;
+    let found = scan(pattern, flags.unicode_sets);
+    let mut p = Parser {
+        at: 0,
+        by_code_point: unicode || for_str,
+        unicode,
+        sets: flags.unicode_sets,
+        named: unicode || found.named,
+        total_groups: found.groups,
+        groups: 0,
+        registers: 0,
+        size: 0,
+        nodes: Vec::new(),
+        places: Vec::new(),
+        named_groups: Vec::new(),
+        pending: Vec::new(),
+        char_sets: Vec::new(),
+        string_lists: Vec::new(),
+        refs: Vec::new(),
+        escapes: Vec::new(),
+        name_starts: Vec::new(),
+        name_parts: Vec::new(),
+    };
+    let mode = Mode {
+        ignore_case: flags.ignore_case,
+        multiline: flags.multiline,
+        dot_all: flags.dot_all,
+        backward: false,
+    };
+    let read = read_pattern(&mut p, pattern, mode);
+    // A name that is there twice comes before whatever stopped the reading.
+    let names = name_table(&mut p)?;
+    let root = read?;
+    resolve_references(&mut p, &names)?;
+    if p.groups != found.groups {
+        return fail(0, Problem::Internal);
+    }
+    let Some(code) = write_program(&p.nodes, root) else { return fail(0, Problem::Internal) };
+    Ok(Program {
+        code,
+        sets: p.char_sets,
+        strings: p.string_lists,
+        refs: p.refs,
+        group_count: p.groups,
+        names,
+        registers: p.registers,
+        pairs: unicode,
+    })
+}

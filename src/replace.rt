@@ -1,0 +1,199 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a match is replaced by, and the pattern that matches a given text.
+
+use crate::error::SearchError;
+use crate::program::Program;
+use crate::regex::{Match, append, between};
+use crate::sets::contains;
+use crate::unicode::white_space;
+
+/// A part of a replacement.
+#[derive(Drop)]
+pub(crate) enum Part {
+    Text(String),
+    /// The text of a group, by its number. 0 is the whole match.
+    Group(usize),
+    /// The text of a group, by its name's index.
+    Name(usize),
+    Before,
+    After,
+}
+
+fn digit_at(text: &[u8], at: usize) -> Option<usize>
+    ensures { (d : ℕ) → result ≡ Some d → d < 10 }
+{
+    match text.get(at) {
+        Some(&byte) if byte >= b'0' && byte <= b'9' => Some((byte - b'0') as usize),
+        _ => None,
+    }
+}
+
+/// The group that the digits at `at` name, and how many digits do: two, if there are as many groups, or else one.
+fn group_number(by: &[u8], at: usize, count: usize) -> Option<(usize, usize)> {
+    let first = digit_at(by, at)?;
+    if let Some(second) = digit_at(by, at.saturating_add(1)) {
+        let both = first * 10 + second;
+        if both >= 1 && both <= count {
+            return Some((both, 2));
+        }
+    }
+    if first >= 1 && first <= count { Some((first, 1)) } else { None }
+}
+
+/// The place of the first `>` from `at` on.
+fn find_end(by: &[u8], at: usize) -> Option<usize> {
+    let mut k = at;
+    while k < by.len() {
+        if by[k] == b'>' {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Reads a replacement by GetSubstitution (§22.1.3.19.1): `$$`, `$&`, `` $` ``, `$'`, `$1` to `$99`, and `$<name>` if the pattern has
+/// names. Any other `$` stands for itself, and a name that no group has for nothing.
+pub(crate) fn read_template(program: &Program, by: &str) -> Vec<Part> {
+    let mut parts: Vec<Part> = Vec::new();
+    let bytes = by.as_bytes();
+    // Whether a `$<` may still find its `>`.
+    let mut may_close = program.names.len() > 0;
+    // What is between `kept` and `at` stands for itself.
+    let mut kept: usize = 0;
+    let mut at: usize = 0;
+    while at < bytes.len() {
+        let here = at;
+        at += 1;
+        if bytes[here] != b'$' {
+            continue;
+        }
+        let first = here.saturating_add(1);
+        let second = here.saturating_add(2);
+        let (part, end) = match bytes.get(first) {
+            Some(&b'$') => {
+                // The first of the two stands for itself.
+                parts.push(Part::Text(String::from(between(by, kept, first))));
+                kept = second;
+                at = second;
+                continue;
+            }
+            Some(&b'&') => (Some(Part::Group(0)), second),
+            Some(&b'`') => (Some(Part::Before), second),
+            Some(&b'\'') => (Some(Part::After), second),
+            Some(&b'<') if may_close => match find_end(bytes, second) {
+                Some(end) => {
+                    let part = match program.find_name(between(by, second, end)) {
+                        Some(name) => Some(Part::Name(name)),
+                        None => None,
+                    };
+                    (part, end.saturating_add(1))
+                }
+                None => {
+                    may_close = false;
+                    continue;
+                }
+            },
+            _ => match group_number(bytes, first, program.group_count) {
+                Some((group, digits)) => (Some(Part::Group(group)), first.saturating_add(digits)),
+                None => continue,
+            },
+        };
+        parts.push(Part::Text(String::from(between(by, kept, here))));
+        if let Some(part) = part {
+            parts.push(part);
+        }
+        kept = end;
+        if end > at {
+            at = end;
+        }
+    }
+    parts.push(Part::Text(String::from(between(by, kept, by.len()))));
+    parts
+}
+
+/// Appends what `found` is replaced by. Each part costs a step, and what it appends counts for the memory.
+pub(crate) fn append_parts(
+    out: &mut String, parts: &[Part], found: &Match<'_, '_>, steps: &mut u64, memory: usize,
+) -> Result<(), SearchError> {
+    for part in parts {
+        if *steps == 0 {
+            return Err(SearchError::TooManySteps);
+        }
+        *steps -= 1;
+        let more = match part {
+            Part::Text(text) => text.as_str(),
+            Part::Group(number) => found.group(*number).unwrap_or(""),
+            Part::Name(index) => found.named(*index).unwrap_or(""),
+            Part::Before => found.around().0,
+            Part::After => found.around().1,
+        };
+        append(out, more, memory)?;
+    }
+    Ok(())
+}
+
+fn hex_digit(value: u32) -> char {
+    let digit = (value % 16) as u8;
+    char::from(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) })
+}
+
+/// A pattern that matches exactly `text`, with any flags (RegExp.escape, §22.2.5.1).
+pub fn escape(text: &str) -> String {
+    let mut out = String::new();
+    let mut is_first = true;
+    for c in text.chars() {
+        // Alone, a digit could go on a back reference before it, and a letter an escape.
+        if is_first && c.is_ascii_alphanumeric() {
+            push_hex(&mut out, c as u32);
+        } else {
+            push_escaped(&mut out, c);
+        }
+        is_first = false;
+    }
+    out
+}
+
+/// Appends `\x` and two digits, or `\u` and four.
+fn push_hex(out: &mut String, code: u32) {
+    out.push('\\');
+    if code <= 0xff {
+        out.push('x');
+    } else {
+        out.push('u');
+        out.push(hex_digit(code / 0x1000));
+        out.push(hex_digit(code / 0x100));
+    }
+    out.push(hex_digit(code / 0x10));
+    out.push(hex_digit(code));
+}
+
+/// EncodeForRegExpEscape (§22.2.5.1.1).
+fn push_escaped(out: &mut String, c: char) {
+    let control = match c {
+        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => Some(c),
+        '\t' => Some('t'),
+        '\n' => Some('n'),
+        '\u{b}' => Some('v'),
+        '\u{c}' => Some('f'),
+        '\r' => Some('r'),
+        _ => None,
+    };
+    if let Some(letter) = control {
+        out.push('\\');
+        out.push(letter);
+        return;
+    }
+    match c {
+        ',' | '-' | '=' | '<' | '>' | '#' | '&' | '!' | '%' | ':' | ';' | '@' | '~' | '\'' | '`' | '"' => push_hex(out, c as u32),
+        _ => {
+            if contains(&white_space(), c as u32) {
+                push_hex(out, c as u32);
+            } else {
+                out.push(c);
+            }
+        }
+    }
+}

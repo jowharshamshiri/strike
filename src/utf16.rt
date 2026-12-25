@@ -1,0 +1,67 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The same for UTF-16, for those who implement JavaScript: text is code units, lone surrogates among them, and without the `u` or
+//! the `v` flag each half of a surrogate pair is a character of its own, as in the language. Places are code units.
+//!
+//! The caller counts the steps, so that a script's budget can go over all its searches.
+
+use crate::error::{PatternError, SearchError};
+use crate::matcher::{Machine, Text, search};
+use crate::program::Program;
+use crate::tree::{compile, read_flags};
+
+/// A pattern compiled for UTF-16.
+#[derive(Drop)]
+pub struct Regex {
+    program: Program,
+}
+
+impl Regex {
+    /// Compiles `pattern` with `flags`, any of `i m s u v`.
+    pub fn new(pattern: &[u16], flags: &str) -> Result<Regex, PatternError> {
+        let flags = read_flags(flags)?;
+        let mut units: Vec<u32> = Vec::new();
+        for &unit in pattern {
+            units.push(unit as u32);
+        }
+        Ok(Regex { program: compile(&units, flags, false)? })
+    }
+
+    /// The first match that starts at `start` or after it: the whole match and then each group, by where it starts and ends, or
+    /// None for a group that took no part. Each step lowers `steps`, and at 0 the answer is `TooManySteps`. The search takes at most
+    /// about `memory` bytes.
+    ///
+    /// With `u` or `v`, a start between the two halves of a pair stands for the pair, so a match may start one unit before it.
+    pub fn find_at(
+        &self, text: &[u16], start: usize, steps: &mut u64, memory: usize,
+    ) -> Result<Option<Vec<Option<(usize, usize)>>>, SearchError>
+        ensures counts { steps.new ≤ steps.old }
+    {
+        search(&self.program, Text::Utf16(text), &mut Machine::new(), start, false, steps, memory)
+    }
+
+    /// The same for a match that starts at `start` and nowhere else, as with the flag `y`.
+    pub fn match_at(
+        &self, text: &[u16], start: usize, steps: &mut u64, memory: usize,
+    ) -> Result<Option<Vec<Option<(usize, usize)>>>, SearchError>
+        ensures counts { steps.new ≤ steps.old }
+    {
+        search(&self.program, Text::Utf16(text), &mut Machine::new(), start, true, steps, memory)
+    }
+
+    /// How many groups the pattern has, without the whole match.
+    pub fn group_count(&self) -> usize {
+        self.program.group_count
+    }
+
+    /// The name of each group, by its number. The first, for the whole match, is None, as for a group without a name.
+    pub fn group_names(&self) -> Vec<Option<&str>> {
+        self.program.group_names()
+    }
+
+    /// About how many bytes the compiled pattern takes.
+    pub fn size(&self) -> usize {
+        self.program.size()
+    }
+}

@@ -1,0 +1,25 @@
+-- Copyright 2026 The strike contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.strike.crate.needs use
+    error-impl-Display-for-PatternError-fmt-returns-goal, error-impl-Display-for-SearchError-fmt-returns-goal
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- What is written is what `written` gives.
+pub error-impl-Display-for-PatternError-fmt-returns {𝓁} : error-impl-Display-for-PatternError-fmt-returns-goal {𝓁}
+error-impl-Display-for-PatternError-fmt-returns known =
+  let (passes, appends) = known.write_str.ensures.value in
+  (passes, λ stated plain done.
+    let (still_plain, appended) = appends stated plain done in
+    (still_plain, (_, tt, appended)))
+
+pub error-impl-Display-for-SearchError-fmt-returns {𝓁} : error-impl-Display-for-SearchError-fmt-returns-goal {𝓁}
+error-impl-Display-for-SearchError-fmt-returns known =
+  let (passes, appends) = known.write_str.ensures.value in
+  (passes, λ stated plain done.
+    let (still_plain, appended) = appends stated plain done in
+    (still_plain, (_, tt, appended)))

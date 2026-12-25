@@ -1,0 +1,340 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Every property that a pattern can name, and the two ways of ignoring case, on every code point.
+
+use crate::{Tally, tables};
+use std::collections::{BTreeMap, BTreeSet};
+use strike::utf16::Regex;
+
+const CODES: usize = 0x110000;
+const MEMORY: usize = 1 << 31;
+
+/// ECMA-262's table of binary properties, by their long names.
+const BINARY: &str = "ASCII ASCII_Hex_Digit Alphabetic Any Assigned Bidi_Control Bidi_Mirrored Case_Ignorable Cased \
+    Changes_When_Casefolded Changes_When_Casemapped Changes_When_Lowercased Changes_When_NFKC_Casefolded Changes_When_Titlecased \
+    Changes_When_Uppercased Dash Default_Ignorable_Code_Point Deprecated Diacritic Emoji Emoji_Component Emoji_Modifier \
+    Emoji_Modifier_Base Emoji_Presentation Extended_Pictographic Extender Grapheme_Base Grapheme_Extend Hex_Digit \
+    IDS_Binary_Operator IDS_Trinary_Operator ID_Continue ID_Start Ideographic Join_Control Logical_Order_Exception Lowercase Math \
+    Noncharacter_Code_Point Pattern_Syntax Pattern_White_Space Quotation_Mark Radical Regional_Indicator Sentence_Terminal \
+    Soft_Dotted Terminal_Punctuation Unified_Ideograph Uppercase Variation_Selector White_Space XID_Continue XID_Start";
+
+fn lines(folder: &str, file: &str) -> Vec<Vec<String>> {
+    let text = std::fs::read_to_string(format!("{folder}/{file}")).expect(file);
+    text.lines()
+        .map(|line| line.split('#').next().unwrap().trim())
+        .filter(|line| *line != "")
+        .map(|line| line.split(';').map(|field| field.trim().to_string()).collect())
+        .collect()
+}
+
+fn hex(text: &str) -> u32 {
+    u32::from_str_radix(text, 16).expect("a code point")
+}
+
+fn first_and_last(text: &str) -> (usize, usize) {
+    let mut ends = text.split("..").map(|end| hex(end) as usize);
+    let first = ends.next().unwrap();
+    (first, ends.next().unwrap_or(first))
+}
+
+/// Every code point once, as UTF-16, in an order that makes no pairs of the surrogates.
+struct Everything {
+    units: Vec<u16>,
+    /// The code point that starts at each unit.
+    codes: Vec<u32>,
+}
+
+impl Everything {
+    fn new() -> Everything {
+        let mut it = Everything { units: Vec::new(), codes: Vec::new() };
+        for code in (0..0xd800).chain(0xdc00..0xe000).chain(0xd800..0xdc00).chain(0xe000..CODES as u32) {
+            it.codes.push(code);
+            match char::from_u32(code) {
+                Some(c) if code > 0xffff => {
+                    it.units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+                    it.codes.push(code);
+                }
+                _ => it.units.push(code as u16),
+            }
+        }
+        it
+    }
+
+    /// The code points that `pattern`, which matches one character, matches.
+    fn matching(&self, pattern: &str, flags: &str) -> Option<Vec<bool>> {
+        let pattern: Vec<u16> = format!("(?:{pattern}){{1,1000}}").encode_utf16().collect();
+        let regex = Regex::new(&pattern, flags).ok()?;
+        let mut out = vec![false; CODES];
+        let mut at = 0;
+        while let Some(found) = regex.find_at(&self.units, at, &mut (1 << 40), MEMORY).unwrap() {
+            let (start, end) = found[0].unwrap();
+            for &code in &self.codes[start..end] {
+                out[code as usize] = true;
+            }
+            at = end;
+        }
+        Some(out)
+    }
+}
+
+fn first_difference(a: &[bool], b: &[bool]) -> String {
+    a.iter().zip(b).position(|(x, y)| x != y).map_or(String::new(), |at| format!("U+{at:04X}"))
+}
+
+fn compare(tally: &mut Tally, all: &Everything, what: &'static str, name: &str, expected: &[bool]) {
+    let Some(found) = all.matching(&format!("\\p{{{name}}}"), "u") else {
+        tally.check(what, false, || format!("{name} is refused"));
+        return;
+    };
+    tally.check(what, found == expected, || format!("{name}, first at {}", first_difference(&found, expected)));
+}
+
+/// General_Category, the binary properties, and the sets that have an escape of their own.
+pub fn properties(tally: &mut Tally, folder: &str) {
+    let all = Everything::new();
+    let values = lines(folder, "PropertyValueAliases.txt");
+
+    let mut categories: Vec<String> = vec!["Cn".to_string(); CODES];
+    let mut start = 0;
+    for row in lines(folder, "UnicodeData.txt") {
+        let code = hex(&row[0]) as usize;
+        if !row[1].ends_with("Last>") {
+            start = code;
+        }
+        if !row[1].ends_with("First>") {
+            categories[start..=code].fill(row[2].clone());
+        }
+    }
+    for row in values.iter().filter(|row| row[0] == "gc") {
+        // The groups have names of one letter, but for LC, the letters that have case.
+        let group = row[1].as_str();
+        let expected: Vec<bool> = categories.iter()
+            .map(|it| if group == "LC" { it == "Lu" || it == "Ll" || it == "Lt" } else { it.starts_with(group) })
+            .collect();
+        for name in &row[1..] {
+            for before in ["", "gc=", "General_Category="] {
+                compare(tally, &all, "names of categories", &format!("{before}{name}"), &expected);
+            }
+        }
+        let inverted: Vec<bool> = expected.iter().map(|it| !it).collect();
+        let found = all.matching(&format!("\\P{{{group}}}"), "u").unwrap();
+        tally.check("complements of categories", found == inverted, || group.to_string());
+    }
+
+    let mut by_name = binary(folder);
+    by_name.insert("Any".into(), vec![true; CODES]);
+    by_name.insert("ASCII".into(), (0..CODES).map(|code| code < 128).collect());
+    by_name.insert("Assigned".into(), categories.iter().map(|it| it != "Cn").collect());
+    let aliases = lines(folder, "PropertyAliases.txt");
+    let wanted: BTreeSet<&str> = BINARY.split_whitespace().collect();
+    for name in &wanted {
+        let expected = &by_name[*name];
+        let mut names: BTreeSet<&str> = BTreeSet::from([*name]);
+        for row in &aliases {
+            if row[1] == *name {
+                names.extend(row.iter().map(|it| it.as_str()));
+            }
+        }
+        // ECMA-262 has the alias `space` alone for White_Space.
+        names.remove("WSpace");
+        for name in names {
+            compare(tally, &all, "names of binary properties", name, expected);
+        }
+    }
+    for row in &aliases {
+        if !wanted.contains(row[1].as_str()) {
+            for name in row {
+                tally.check("names that patterns do not have", Regex::new(&units(&format!("\\p{{{name}}}")), "u").is_err(), || name.clone());
+            }
+        }
+    }
+
+    let space: Vec<bool> = (0..CODES).map(|code| categories[code] == "Zs" || matches!(code, 9..=13 | 0xfeff | 0x2028 | 0x2029)).collect();
+    tally.check("other sets", all.matching("\\s", "") == Some(space.clone()), || "\\s".into());
+    tally.check("other sets", all.matching("\\s", "u") == Some(space), || "\\s with u".into());
+    let word = |code: usize| code < 128 && ((code as u8).is_ascii_alphanumeric() || code == 0x5f);
+    let words: Vec<bool> = (0..CODES).map(word).collect();
+    tally.check("other sets", all.matching("\\w", "u") == Some(words.clone()), || "\\w".into());
+    let folded: Vec<bool> = (0..CODES).map(|code| word(code) || code == 0x17f || code == 0x212a).collect();
+    tally.check("other sets", all.matching("\\w", "iu") == Some(folded), || "\\w with iu".into());
+    let line: Vec<bool> = (0..CODES).map(|code| !matches!(code, 10 | 13 | 0x2028 | 0x2029)).collect();
+    tally.check("other sets", all.matching(".", "u") == Some(line), || ".".into());
+}
+
+/// The binary properties that a file lists, by their long names.
+fn binary(folder: &str) -> BTreeMap<String, Vec<bool>> {
+    let mut by_name: BTreeMap<String, Vec<bool>> = BTreeMap::new();
+    for file in ["PropList.txt", "DerivedCoreProperties.txt", "DerivedNormalizationProps.txt", "DerivedBinaryProperties.txt", "emoji-data.txt"] {
+        for row in lines(folder, file) {
+            if row.len() == 2 {
+                let (first, last) = first_and_last(&row[0]);
+                by_name.entry(row[1].clone()).or_insert_with(|| vec![false; CODES])[first..=last].fill(true);
+            }
+        }
+    }
+    by_name
+}
+
+/// Script and Script_Extensions.
+pub fn scripts(tally: &mut Tally, folder: &str) {
+    let all = Everything::new();
+    let values = lines(folder, "PropertyValueAliases.txt");
+    let mut scripts: Vec<String> = vec!["Unknown".to_string(); CODES];
+    for row in lines(folder, "Scripts.txt") {
+        let (first, last) = first_and_last(&row[0]);
+        scripts[first..=last].fill(row[1].clone());
+    }
+    let mut extensions: Vec<Option<String>> = vec![None; CODES];
+    for row in lines(folder, "ScriptExtensions.txt") {
+        let (first, last) = first_and_last(&row[0]);
+        extensions[first..=last].fill(Some(row[1].clone()));
+    }
+    for row in values.iter().filter(|row| row[0] == "sc") {
+        let is_script: Vec<bool> = scripts.iter().map(|it| *it == row[2]).collect();
+        let has_extension: Vec<bool> = (0..CODES)
+            .map(|code| match &extensions[code] {
+                Some(list) => list.split(' ').any(|it| it == row[1]),
+                None => is_script[code],
+            })
+            .collect();
+        let names: BTreeSet<&String> = row[1..].iter().collect();
+        for name in names {
+            compare(tally, &all, "names of scripts", &format!("Script={name}"), &is_script);
+            compare(tally, &all, "names of scripts in extensions", &format!("Script_Extensions={name}"), &has_extension);
+        }
+        tally.check("names of scripts", Regex::new(&units(&format!("\\p{{sc={}}}\\p{{scx={}}}", row[1], row[1])), "u").is_ok(), || row[1].clone());
+    }
+}
+
+pub fn names_and_case(tally: &mut Tally, folder: &str) {
+    names_of_groups(tally, &binary(folder));
+    strings(tally, folder);
+    case(tally, folder);
+}
+
+fn units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+/// Which characters a group name may begin with, and go on with.
+fn names_of_groups(tally: &mut Tally, by_name: &BTreeMap<String, Vec<bool>>) {
+    for c in '\0'..=char::MAX {
+        let code = c as usize;
+        // These end the name, begin an escape, or make the group a lookbehind.
+        if matches!(c, '>' | '\\' | '=' | '!') {
+            continue;
+        }
+        let starts = by_name["ID_Start"][code] || c == '$' || c == '_';
+        let goes_on = by_name["ID_Continue"][code] || c == '$' || c == '\u{200c}' || c == '\u{200d}';
+        let is_right = strike::Regex::new(&format!("(?<{c}>)"), "").is_ok() == starts
+            && strike::Regex::new(&format!("(?<a{c}>)"), "").is_ok() == goes_on;
+        tally.check("characters in group names", is_right, || format!("U+{code:04X}"));
+    }
+}
+
+/// The properties of strings: each has all its strings, and no more of them.
+fn strings(tally: &mut Tally, folder: &str) {
+    let mut kinds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rows = lines(folder, "emoji-sequences.txt");
+    rows.extend(lines(folder, "emoji-zwj-sequences.txt"));
+    for row in rows {
+        let mut found: Vec<String> = Vec::new();
+        if row[0].contains("..") {
+            let (first, last) = first_and_last(&row[0]);
+            found.extend((first..=last).map(|code| char::from_u32(code as u32).unwrap().to_string()));
+        } else {
+            found.push(row[0].split(' ').map(|code| char::from_u32(hex(code)).unwrap()).collect());
+        }
+        kinds.entry(row[1].clone()).or_default().extend(found.iter().cloned());
+        kinds.entry("RGI_Emoji".into()).or_default().extend(found);
+    }
+    let everything = kinds["RGI_Emoji"].clone();
+    tally.check("properties of strings", kinds.len() == 7, || format!("{} of them", kinds.len()));
+    for (kind, own) in &kinds {
+        for flags in ["v", "iv"] {
+            let regex = strike::Regex::new(&format!("^\\p{{{kind}}}$"), flags).unwrap();
+            let behind = strike::Regex::new(&format!("(?<=^\\p{{{kind}}})$"), flags).unwrap();
+            for string in &everything {
+                let is_in = own.contains(string);
+                let is_right = regex.is_match(string).unwrap() == is_in && behind.is_match(string).unwrap() == is_in;
+                tally.check("strings of properties", is_right, || format!("{kind}, {string:?}"));
+            }
+        }
+        let index = tables::STRING_NAMES.iter().position(|it| *it == kind.as_bytes()).unwrap();
+        // The table has the longer strings, and leaves out those of RGI_Emoji.
+        let count = own.iter().filter(|it| it.chars().count() > 1).count();
+        let held = count_strings(tables::STRING_LISTS[index]);
+        tally.check("properties of strings", held == if kind == "RGI_Emoji" { 0 } else { count }, || format!("{kind} has {held}"));
+    }
+}
+
+/// How many strings a list of the tables holds: each is its length and then as many code points.
+fn count_strings(bytes: &[u8]) -> usize {
+    let mut numbers: Vec<usize> = vec![0];
+    for byte in bytes {
+        let last = numbers.len() - 1;
+        numbers[last] = numbers[last] * 16 + (byte & 15) as usize;
+        if byte & 0x20 == 0 {
+            numbers.push(0);
+        }
+    }
+    let mut count = 0;
+    let mut at = 0;
+    while at + 1 < numbers.len() {
+        at += numbers[at] + 1;
+        count += 1;
+    }
+    count
+}
+
+/// The tables of case, whole, and what they come to in patterns.
+fn case(tally: &mut Tally, folder: &str) {
+    let mut folds: BTreeMap<u32, u32> = BTreeMap::new();
+    for row in lines(folder, "CaseFolding.txt") {
+        if row[1] == "C" || row[1] == "S" {
+            folds.insert(hex(&row[0]), hex(&row[2]));
+        }
+    }
+    let table: BTreeMap<u32, u32> = tables::FOLD_FROM.iter().copied().zip(tables::FOLD_TO.iter().copied()).collect();
+    for code in 0..CODES as u32 {
+        tally.check("simple case foldings", table.get(&code) == folds.get(&code), || format!("U+{code:04X}"));
+    }
+    tally.check("simple case foldings", tables::FOLD_FROM.is_sorted() && tables::FOLD_FROM.len() == folds.len(), || "the table's order".into());
+
+    let mut uppers: BTreeMap<u32, String> = BTreeMap::new();
+    for row in lines(folder, "UnicodeData.txt") {
+        if row[12] != "" {
+            uppers.insert(hex(&row[0]), row[12].clone());
+        }
+    }
+    for row in lines(folder, "SpecialCasing.txt") {
+        // Those with a condition have a field more.
+        if row.len() == 5 {
+            uppers.insert(hex(&row[0]), row[3].clone());
+        }
+    }
+    let table: BTreeMap<u16, u16> = tables::UPPER_FROM.iter().copied().zip(tables::UPPER_TO.iter().copied()).collect();
+    for unit in 0..=0xffffu16 {
+        let upper = match uppers.get(&(unit as u32)) {
+            Some(text) if !text.contains(' ') => hex(text),
+            _ => unit as u32,
+        };
+        let expected = if upper > 0xffff || (unit > 127 && upper < 128) { unit } else { upper as u16 };
+        tally.check("upper cases", table.get(&unit).copied().unwrap_or(unit) == expected, || format!("U+{unit:04X}"));
+    }
+    tally.check("upper cases", tables::UPPER_FROM.is_sorted(), || "the table's order".into());
+
+    // Two characters that fold to one match each other, in a pattern, a class and a back reference.
+    for (from, to) in &folds {
+        let (a, b) = (char::from_u32(*from).unwrap(), char::from_u32(*to).unwrap());
+        for flags in ["iu", "iv"] {
+            for pattern in [format!("^{a}$"), format!("^[{a}]$"), format!("^[^{a}]$")] {
+                let is_match = strike::Regex::new(&pattern, flags).unwrap().is_match(&b.to_string()).unwrap();
+                tally.check("characters that ignore case", is_match != pattern.contains("[^"), || format!("{pattern} {flags} on {b}"));
+            }
+            let twice = strike::Regex::new("^(.)\\1$", flags).unwrap().is_match(&format!("{a}{b}")).unwrap();
+            tally.check("characters that ignore case", twice, || format!("{a} and {b}"));
+        }
+    }
+}

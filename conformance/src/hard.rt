@@ -1,0 +1,114 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Patterns and texts that are hard, products of two hard things among them, and what each takes. No answer is looked at here: the
+//! question is whether anything grows faster than it may.
+
+use crate::Tally;
+use std::time::{Duration, Instant};
+use strike::Regex;
+
+/// What compiling any pattern may take, and searching a text of 100,000 characters with the limits that a search has by itself. The
+/// first takes some 0.1 s at most here, and the second about 1 s.
+const COMPILING: Duration = Duration::from_secs(2);
+const SEARCHING: Duration = Duration::from_secs(10);
+
+/// Patterns of about `n` bytes.
+fn patterns(n: usize) -> Vec<(&'static str, String, &'static str)> {
+    let r = |s: &str| s.repeat(n / s.len());
+    let mut ranges = String::new(); let mut c = 0x3400u32; while ranges.len() < n && c < 0xfff0 { ranges.push(char::from_u32(c).unwrap()); c += 2; if c == 0xd800 { c = 0xe000; } }
+    let names: String = (0..n / 12).map(|i| format!("(?<a{i:06}>)")).collect();
+    let refs: String = (0..n / 24).map(|i| format!("(?<a{i:06}>)\\k<a{i:06}>")).collect();
+    let q: String = (0..n / 8).map(|i| format!("{:x}|", i * 2654435761 % 0xfffffff)).collect();
+    vec![
+        ("letters", r("a"), ""), ("letters behind", format!("(?<={})", r("a")), ""), ("letters, iu", r("a"), "iu"), ("dots, i", r("."), "i"), ("dots, iv", r("."), "iv"),
+        ("\\w, iu", r("\\w"), "iu"), ("\\P{L}, iv", r("\\P{L}"), "iv"), ("small classes, iu", r("[ab]"), "iu"), ("negated classes, iv", r("[^ab]"), "iv"),
+        ("\\p{L}", r("\\p{L}"), "u"), ("\\p{RGI_Emoji}", r("\\p{RGI_Emoji}"), "v"), ("\\p{RGI_Emoji}, i", r("\\p{RGI_Emoji}"), "iv"),
+        ("class of ranges", format!("[{ranges}]"), "u"), ("class of ranges, iv", format!("[{ranges}]"), "iv"),
+        ("ranges && ranges", format!("[[{}]&&[{}]]", &ranges[..ranges.len() / 6 * 3], &ranges[..ranges.len() / 6 * 3]), "v"),
+        ("ranges && a && a", format!("[[{}]{}]", &ranges[..ranges.len() / 6 * 3], "&&[^a]".repeat(n / 12)), "v"),
+        ("ranges -- a -- a", format!("[[{}]{}]", &ranges[..ranges.len() / 6 * 3], "--a".repeat(n / 6)), "v"),
+        ("strings && strings", format!("[\\q{{{q}}}&&\\q{{{q}}}]"), "v"), ("strings -- a -- a", format!("[\\q{{{q}}}{}]", "--a".repeat(n / 6)), "v"),
+        ("class of \\p{L}", format!("[{}]", r("\\p{L}")), "u"), ("class of \\p{RGI_Emoji}", format!("[{}]", r("\\p{RGI_Emoji}")), "v"), ("[\\p{L}a]", r("[\\p{L}a]"), "iu"),
+        ("\\q one long, many", format!("[\\q{{{}|{q}}}]", "a".repeat(n / 2)), "v"), ("[[^a]] nested, iv", r("[[^a]]"), "iv"),
+        ("alternatives", r("ab|"), ""), ("groups", r("()"), ""), ("names", names.clone(), ""), ("names, \\k", refs, ""), ("one name, |", r("(?<a>)|"), ""),
+        ("one name, |, many \\k", format!("(?:{}){}", r("(?<a>)|"), r("\\k<a>")), ""), ("names in 900 (?:|", format!("{}{names}{}", "(?:|".repeat(900), ")".repeat(900)), ""),
+        ("long name", format!("(?<{}>)", r("a")), ""), ("long name, not ASCII", format!("(?<{}>)", r("é")), ""), ("900 nested", format!("{}{}{}", "(?:".repeat(900), r("a"), ")".repeat(900)), ""),
+        ("900 nested (?<=", format!("{}{}{}", "(?<=".repeat(900), r("a"), ")".repeat(900)), ""), ("{1{1{1", r("{1"), ""), ("a{1111", format!("a{{{}", "1".repeat(n)), ""), ("a{0001}", r("a{00000001}"), ""),
+        ("\\u{0000", format!("\\u{{{}61}}", "0".repeat(n)), "u"), ("\\1111", r("\\1"), ""), ("\\1 and digits", format!("()\\{}", "1".repeat(n)), ""), ("|", r("|"), ""), ("(?i:)(?-i:)", r("(?i:)(?-i:)"), ""),
+    ]
+}
+/// Patterns, their flags, and texts of about `long` bytes.
+fn searches(long: usize) -> Vec<(&'static str, String, &'static str, String)> {
+    let a = |n: usize| "a".repeat(n);
+    let words: String = (0..5000).map(|i| format!("word{i}|")).collect();
+    let pre: String = (0..20000).map(|i| format!("{:x}|", i * 7919 % 99991)).collect();
+    let ranges: String = (0..20000u32).map(|i| char::from_u32(0x3400 + i * 2).unwrap()).filter(|c| (*c as u32) < 0xd000).collect();
+    let names: String = (0..5000).map(|i| format!("(?<a{i:05}>)")).collect();
+    let many: String = (0..2000).map(|_| "(?<a>b)|").collect();
+    vec![
+        ("(a+)+b", "(a+)+b".into(), "", a(long)), ("(a|a)*b", "(a|a)*b".into(), "", a(long)), ("(.*)*x", "(.*)*x".into(), "", a(long)),
+        ("a*b", "a*b".into(), "", a(long)), ("(?<=a*)b", "(?<=a*)b".into(), "", a(long)), ("[^x]*x", "[^x]*x".into(), "iu", "k".repeat(long)),
+        ("b", "b".into(), "", a(long)), ("\\p{L}", "\\p{L}".into(), "u", "1".repeat(long)), ("\\p{RGI_Emoji}", "\\p{RGI_Emoji}".into(), "v", a(long)),
+        ("\\p{RGI_Emoji} on people", "\\p{RGI_Emoji}!".into(), "v", "👩".repeat(long / 4)), ("\\p{RGI_Emoji} on flags", "^\\p{RGI_Emoji}*!".into(), "v", "🇩🇪".repeat(long / 8)),
+        ("class of 20000 ranges", format!("[{ranges}]b"), "u", "\u{3402}".repeat(long / 3)), ("20000 strings", format!("[\\q{{{pre}zz}}]!"), "v", "12345".repeat(long / 5)),
+        ("one long string", format!("[\\q{{{}b}}]", a(50000)), "v", a(long)),
+        ("(a*)\\1b", "(a*)\\1b".into(), "", a(long)), ("^(a*)c\\1|^(a*)\\2b", "^(a*)c\\1|^(a*)\\2b".into(), "", a(long) + "c"),
+        ("5000 words", format!("{words}zz"), "", a(long)), ("5000 groups", format!("a(?:{})b", "()".repeat(5000)), "", "c".repeat(long)), ("5000 groups cleared", format!("(?:a|{})*b", "()".repeat(5000)), "", a(long)),
+        ("(?=(?=(?= 900", format!("(?:{}a*{}a)*b", "(?=".repeat(900), ")".repeat(900)), "", a(long)), ("^(?:a)*$", "^(?:a)*$".into(), "", a(long)), ("^(?:(?=a)a)*$", "^(?:(?=a)a)*$".into(), "", a(long)),
+        ("(?:){1000000000}", "(?:){1000000000}".into(), "", a(1)), ("2000 groups <a>, \\k<a>", format!("(?:{many}a\\k<a>)*!"), "", a(long)),
+    ]
+}
+
+/// Calls that do something for each match, and the milliseconds that each takes.
+fn calls(text: &str) -> Vec<(&'static str, usize)> {
+    let regex = |pattern: &str| Regex::new(pattern, "").unwrap();
+    let names: String = (0..5000).map(|i| format!("(?<a{i:05}>)")).collect();
+    let many = "(?<a>b)|".repeat(2000);
+    let mut out = Vec::new();
+    let mut time = |name: &'static str, run: &dyn Fn() -> usize| {
+        let start = Instant::now();
+        let result = run();
+        println!("{name:31}{:>9}{:>10.2} ms  {result}", text.len(), start.elapsed().as_secs_f64() * 1e3);
+        out.push((name, start.elapsed().as_millis() as usize));
+    };
+    time("matches of a", &|| regex("a").matches(text).count());
+    time("matches of nothing", &|| regex("").matches(text).count());
+    time("matches with 5000 groups", &|| regex(&format!("a{}", "()".repeat(5000))).matches(text).count());
+    time("matches that look ahead", &|| regex("a(?=.*b)|a").matches(text).count());
+    time("replace by $`", &|| regex("a").replace_all(text, "$`").map_or(0, |it| it.len()));
+    time("replace by 1000 empty groups", &|| regex("()a").replace_all(text, &"$1".repeat(1000)).map_or(0, |it| it.len()));
+    time("replace by a name of 5000", &|| regex(&format!("{names}a")).replace_all("aaaa", &"$<a04999>".repeat(1000)).map_or(0, |it| it.len()));
+    time("replace by $<$<$<", &|| regex("(?<a>b)").replace_all("b", &"$<".repeat(text.len())).map_or(0, |it| it.len()));
+    time("replace by names not there", &|| regex(&names).replace_all("b", &"$<nope>".repeat(text.len())).map_or(0, |it| it.len()));
+    time("replace by one of 2000 of a name", &|| regex(&format!("{many}(?<a>a)")).replace_all(text, "$<a>").map_or(0, |it| it.len()));
+    time("split at nothing", &|| regex("").split(text).map_or(0, |it| it.len()));
+    time("escape", &|| strike::escape(text).len());
+    out
+}
+
+pub fn times(tally: &mut Tally) {
+    for n in [100_000, 1_000_000] {
+        for (name, pattern, flags) in patterns(n) {
+            let start = Instant::now();
+            let result = Regex::new(&pattern, flags);
+            let took = start.elapsed();
+            let result = result.err().map_or("compiled".to_string(), |error| error.to_string());
+            println!("{name:28}{flags:3}{:>9}{:>10.2} ms  {result}", pattern.len(), took.as_secs_f64() * 1e3);
+            tally.check("hard patterns", took < COMPILING, || format!("{name} of {n}"));
+        }
+    }
+    for long in [1_000, 100_000] {
+        for (name, pattern, flags, text) in searches(long) {
+            let regex = Regex::new(&pattern, flags).expect(name);
+            let start = Instant::now();
+            let result = regex.is_match(&text);
+            let took = start.elapsed();
+            println!("{name:28}{flags:3}{:>9}{:>10.2} ms  {result:?}", text.len(), took.as_secs_f64() * 1e3);
+            tally.check("hard searches", took < SEARCHING, || format!("{name} of {long}"));
+        }
+        for (name, took) in calls(&"a".repeat(long)) {
+            tally.check("hard searches", took < SEARCHING.as_millis() as usize, || format!("{name} of {long}"));
+        }
+    }
+}

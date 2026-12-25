@@ -1,0 +1,51 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a search may take.
+
+/// The most steps and the most memory that one call may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    steps: Option<u64>,
+    memory: Option<usize>,
+}
+
+/// The steps that a search has by default, before those for its text.
+const STEPS: u64 = 10_000_000;
+
+/// The steps that a search has by default for each byte of its text.
+const STEPS_FOR_A_BYTE: u64 = 1_000;
+
+/// The bytes that a search may take by default, beside the length of its text.
+const MEMORY: usize = 256 * 1024 * 1024;
+
+impl Limits {
+    /// 10,000,000 steps and 1,000 more for each byte of the text, and 256 MiB of memory beside the text's length.
+    pub fn new() -> Limits {
+        Limits { steps: None, memory: None }
+    }
+
+    /// Exactly so many steps, however long the text is.
+    pub fn steps(self, most: u64) -> Limits {
+        Limits { steps: Some(most), memory: self.memory }
+    }
+
+    /// Exactly so many bytes, however long the text is.
+    pub fn memory(self, most: usize) -> Limits {
+        Limits { steps: self.steps, memory: Some(most) }
+    }
+
+    pub(crate) fn steps_for(self, length: usize) -> u64 {
+        match self.steps {
+            Some(most) => most,
+            None => (length as u64).saturating_mul(STEPS_FOR_A_BYTE).saturating_add(STEPS),
+        }
+    }
+
+    pub(crate) fn memory_for(self, length: usize) -> usize {
+        match self.memory {
+            Some(most) => most,
+            None => length.saturating_add(MEMORY),
+        }
+    }
+}

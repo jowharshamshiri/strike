@@ -1,0 +1,198 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What can be wrong: with a pattern, and with a search.
+
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// Why a pattern or its flags are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatternProblem {
+    /// A flag other than `i m s u v`, and none of `d g y` either.
+    UnknownFlag,
+    /// `d`, `g` or `y`: they say how JavaScript's RegExp objects are used, and change no pattern.
+    FlagOfObjects,
+    /// A flag given twice.
+    DuplicateFlag,
+    /// Both `u` and `v`.
+    UnicodeAndSets,
+    /// A `)` that closes no group.
+    UnmatchedParenthesis,
+    /// A group without its `)`.
+    UnterminatedGroup,
+    /// `(?` followed by neither `:`, `=`, `!`, `<` nor modifiers and `:`.
+    InvalidGroup,
+    /// Modifiers, as in `(?i-m:`, with a letter twice or none at all.
+    InvalidModifiers,
+    /// A quantifier with nothing to repeat, or after an assertion that cannot be repeated.
+    NothingToRepeat,
+    /// `{`, `}` or `]` alone, with `u` or `v`.
+    LoneSyntaxCharacter,
+    /// `{n,m}` with `n` greater than `m`.
+    QuantifierOutOfOrder,
+    /// An escape that these flags do not allow, or a `\\` at the end.
+    InvalidEscape,
+    /// With `u` or `v`, a `\\u` without four hexadecimal digits or a code point in braces.
+    InvalidUnicodeEscape,
+    /// With `u` or `v`, a back reference to a group number that the pattern does not have.
+    InvalidBackReference,
+    /// A group name that is no identifier, or a `\\k` without a name.
+    InvalidGroupName,
+    /// Two groups of one name that can both take part in a match.
+    DuplicateGroupName,
+    /// A `\\k<name>` for which no group has the name.
+    UndefinedGroupName,
+    /// A `\\p{…}` or `\\P{…}` that names no property or value.
+    InvalidPropertyName,
+    /// A property of strings, such as `RGI_Emoji`, without `v`.
+    PropertyOfStrings,
+    /// A character class without its `]`.
+    UnterminatedClass,
+    /// A range in a class whose ends are out of order.
+    ClassRangeOutOfOrder,
+    /// With `u`, a range in a class with a set such as `\\d` at an end.
+    ClassRangeWithClass,
+    /// With `v`, operators of different kinds in one class, or an operator without its operand.
+    InvalidClassSetOperation,
+    /// With `v`, a character in a class that needs a `\\` before it.
+    InvalidClassSetCharacter,
+    /// The complement (`[^…]` or `\\P{…}`) of a set that may hold strings.
+    NegatedStrings,
+    /// More than `MAX_NESTING` groups, or classes, within each other.
+    TooDeep,
+    /// More than `MAX_PROGRAM` instructions, ranges and characters.
+    TooLarge,
+    /// A defect of this can, which no pattern is known to show.
+    Internal,
+}
+
+/// Why a pattern is refused, and where. It never holds any of the pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternError {
+    at: usize,
+    problem: PatternProblem,
+}
+
+impl PatternError {
+    pub(crate) fn new(at: usize, problem: PatternProblem) -> PatternError {
+        PatternError { at, problem }
+    }
+
+    /// Where in the pattern it is, from 0: a byte of a `&str`, and a code unit for `utf16`. For the problems of flags, a byte of the flags.
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
+    pub fn problem(&self) -> PatternProblem {
+        self.problem
+    }
+}
+
+impl Display for PatternError {
+    // It writes some text, whatever the error, so writing it into a string never fails.
+    ghost shows = { λ _. Some specs.any_text };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&written(*self))
+    }
+}
+
+/// What is wrong and where, as in `a group without its ), at 3 of the pattern`.
+fn written(error: PatternError) -> String {
+    let (problem, whole) = text_of(error.problem);
+    let mut out = String::from(problem);
+    out.push_str(", at ");
+    push_number(&mut out, error.at);
+    out.push_str(whole);
+    out
+}
+
+/// Appends `number` in decimal digits.
+fn push_number(out: &mut String, number: usize) {
+    let mut digits: [u8; 20] = [0; 20];
+    let mut count = 0;
+    let mut left = number;
+    while count < 20 {
+        digits[count] = (left % 10) as u8;
+        left = left / 10;
+        count += 1;
+        if left == 0 {
+            break;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        out.push(char::from(b'0'.saturating_add(digits[count])));
+    }
+}
+
+/// What a problem is, and what its place is a place of.
+fn text_of(problem: PatternProblem) -> (&'static str, &'static str) {
+    const PATTERN: &str = " of the pattern";
+    const FLAGS: &str = " of the flags";
+    match problem {
+        PatternProblem::UnknownFlag => ("an unknown flag", FLAGS),
+        PatternProblem::FlagOfObjects => ("a flag that only RegExp objects have", FLAGS),
+        PatternProblem::DuplicateFlag => ("a flag given twice", FLAGS),
+        PatternProblem::UnicodeAndSets => ("both of the flags u and v", FLAGS),
+        PatternProblem::UnmatchedParenthesis => ("a ) that closes no group", PATTERN),
+        PatternProblem::UnterminatedGroup => ("a group without its )", PATTERN),
+        PatternProblem::InvalidGroup => ("a group of no known kind after (?", PATTERN),
+        PatternProblem::InvalidModifiers => ("modifiers given twice, or none", PATTERN),
+        PatternProblem::NothingToRepeat => ("a quantifier with nothing to repeat", PATTERN),
+        PatternProblem::LoneSyntaxCharacter => ("a bracket or brace that needs a backslash", PATTERN),
+        PatternProblem::QuantifierOutOfOrder => ("a quantifier whose least is above its most", PATTERN),
+        PatternProblem::InvalidEscape => ("an invalid escape", PATTERN),
+        PatternProblem::InvalidUnicodeEscape => ("an invalid Unicode escape", PATTERN),
+        PatternProblem::InvalidBackReference => ("a back reference to a group that is not there", PATTERN),
+        PatternProblem::InvalidGroupName => ("an invalid group name", PATTERN),
+        PatternProblem::DuplicateGroupName => ("two groups of one name that can both match", PATTERN),
+        PatternProblem::UndefinedGroupName => ("a back reference to a name that no group has", PATTERN),
+        PatternProblem::InvalidPropertyName => ("an unknown Unicode property", PATTERN),
+        PatternProblem::PropertyOfStrings => ("a property of strings without the flag v", PATTERN),
+        PatternProblem::UnterminatedClass => ("a class without its ]", PATTERN),
+        PatternProblem::ClassRangeOutOfOrder => ("a range whose ends are out of order", PATTERN),
+        PatternProblem::ClassRangeWithClass => ("a range with a set at an end", PATTERN),
+        PatternProblem::InvalidClassSetOperation => ("operators that a class cannot mix, or without an operand", PATTERN),
+        PatternProblem::InvalidClassSetCharacter => ("a character in a class that needs a backslash", PATTERN),
+        PatternProblem::NegatedStrings => ("the complement of a set with strings", PATTERN),
+        PatternProblem::TooDeep => ("groups or classes nested too deeply", PATTERN),
+        PatternProblem::TooLarge => ("the pattern is too large", PATTERN),
+        PatternProblem::Internal => ("a defect of strike", PATTERN),
+    }
+}
+
+impl Error for PatternError {}
+
+/// Why a search has no answer. None of these says whether the text matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchError {
+    /// It took all the steps that it may.
+    TooManySteps,
+    /// It needs more memory than it may take, for its choices or for the text that it makes.
+    TooMuchMemory,
+    /// The start is past the end of the text, or inside a character.
+    InvalidStart,
+    /// A defect of this can, which no search is known to show.
+    Internal,
+}
+
+impl Display for SearchError {
+    ghost shows = { λ _. Some specs.any_text };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(search_text_of(*self))
+    }
+}
+
+fn search_text_of(error: SearchError) -> &'static str {
+    match error {
+        SearchError::TooManySteps => "the search takes too many steps",
+        SearchError::TooMuchMemory => "the search takes too much memory",
+        SearchError::InvalidStart => "the start is no place in the text",
+        SearchError::Internal => "a defect of strike",
+    }
+}
+
+impl Error for SearchError {}

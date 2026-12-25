@@ -1,0 +1,83 @@
+built-ins/RegExp/buffer-boundaries/slash-lower-case-z-matches-end-of-buffer-u-mode.js	it tests a proposal
+built-ins/RegExp/buffer-boundaries/slash-lower-case-z-matches-end-of-buffer-v-mode.js	it tests a proposal
+built-ins/RegExp/buffer-boundaries/slash-upper-case-a-matches-start-of-buffer-u-mode.js	it tests a proposal
+built-ins/RegExp/buffer-boundaries/slash-upper-case-a-matches-start-of-buffer-v-mode.js	it tests a proposal
+built-ins/RegExp/buffer-boundaries/slash-upper-case-z-matches-lineterminatorsequence-end-of-buffer-u-mode.js	it tests a proposal
+built-ins/RegExp/buffer-boundaries/slash-upper-case-z-matches-lineterminatorsequence-end-of-buffer-v-mode.js	it tests a proposal
+built-ins/RegExp/buffer-boundaries/syntax/quantifier-u-mode.js	it tests a proposal
+built-ins/RegExp/buffer-boundaries/syntax/quantifier-v-mode.js	it tests a proposal
+built-ins/RegExp/buffer-boundaries/syntax/u-mode.js	it tests a proposal
+built-ins/RegExp/buffer-boundaries/syntax/v-mode.js	it tests a proposal
+built-ins/RegExp/escape/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/proto-from-ctor-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/Symbol.replace/flags-tostring-error.js	V8 fails it: Expected a CustomError but got a Test262Error
+built-ins/RegExp/prototype/Symbol.replace/get-flags-err.js	V8 fails it: Expected a CustomError but got a Test262Error
+built-ins/RegExp/prototype/Symbol.replace/get-unicode-error.js	V8 fails it: Expected a Test262Error to be thrown but no exception was thrown at all
+built-ins/RegExp/prototype/Symbol.split/splitter-proto-from-ctor-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/dotAll/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/global/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/hasIndices/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/ignoreCase/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/multiline/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/source/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/sticky/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/unicode/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/prototype/unicodeSets/cross-realm.js	it needs another realm or agent
+built-ins/RegExp/unicodeSets/character-class-complement-ignorecase.js	V8 fails it: U+017F LATIN SMALL LETTER LONG S folds to s Expected SameValue(?true?, ?false?) to be true
+built-ins/RegExp/unicodeSets/class-string-disjunction-ignorecase.js	V8 fails it: A folds to a Expected SameValue(?false?, ?true?) to be true
+built-ins/RegExp/unicodeSets/property-escape-complement-ignorecase.js	V8 fails it: U+017F LATIN SMALL LETTER LONG S folds to s Expected SameValue(?true?, ?false?) to be true
+built-ins/RegExp/unicodeSets/property-escape-ignorecase-simple-case-folding.js	V8 fails it: U+017F LATIN SMALL LETTER LONG S folds to s Expected SameValue(?false?, ?true?) to be true
+annexB/built-ins/RegExp/buffer-boundaries/not-supported-outside-unicode-modes.js	it tests a proposal
+annexB/built-ins/RegExp/legacy-accessors/index/prop-desc.js	V8 fails it: $1 setter Expected SameValue(?function set $1() { [native code] }?, ?undefined?) to be true
+annexB/built-ins/RegExp/legacy-accessors/index/this-cross-realm-constructor.js	it needs another realm or agent
+annexB/built-ins/RegExp/legacy-accessors/index/this-not-regexp-constructor.js	V8 fails it: RegExp.$1 getter throws for property descriptor receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/index/this-subclass-constructor.js	V8 fails it: RegExp.$1 getter throws for subclass receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/input/this-cross-realm-constructor.js	it needs another realm or agent
+annexB/built-ins/RegExp/legacy-accessors/input/this-not-regexp-constructor.js	V8 fails it: RegExp.input getter throws for property descriptor receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/input/this-subclass-constructor.js	V8 fails it: RegExp.input getter throws for subclass receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/lastMatch/prop-desc.js	V8 fails it: `set` property Expected SameValue(?function set lastMatch() { [native code] }?, ?undefined?) to be true
+annexB/built-ins/RegExp/legacy-accessors/lastMatch/this-cross-realm-constructor.js	it needs another realm or agent
+annexB/built-ins/RegExp/legacy-accessors/lastMatch/this-not-regexp-constructor.js	V8 fails it: RegExp.lastMatch getter throws for property descriptor receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/lastMatch/this-subclass-constructor.js	V8 fails it: RegExp.lastMatch getter throws for subclass receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/lastParen/prop-desc.js	V8 fails it: `set` property Expected SameValue(?function set lastParen() { [native code] }?, ?undefined?) to be true
+annexB/built-ins/RegExp/legacy-accessors/lastParen/this-cross-realm-constructor.js	it needs another realm or agent
+annexB/built-ins/RegExp/legacy-accessors/lastParen/this-not-regexp-constructor.js	V8 fails it: RegExp.lastParen getter throws for property descriptor receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/lastParen/this-subclass-constructor.js	V8 fails it: RegExp.lastParen getter throws for subclass receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/leftContext/prop-desc.js	V8 fails it: `set` property Expected SameValue(?function set leftContext() { [native code] }?, ?undefined?) to be true
+annexB/built-ins/RegExp/legacy-accessors/leftContext/this-cross-realm-constructor.js	it needs another realm or agent
+annexB/built-ins/RegExp/legacy-accessors/leftContext/this-not-regexp-constructor.js	V8 fails it: RegExp.leftContext getter throws for property descriptor receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/leftContext/this-subclass-constructor.js	V8 fails it: RegExp.leftContext getter throws for subclass receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/rightContext/prop-desc.js	V8 fails it: `set` property Expected SameValue(?function set rightContext() { [native code] }?, ?undefined?) to be true
+annexB/built-ins/RegExp/legacy-accessors/rightContext/this-cross-realm-constructor.js	it needs another realm or agent
+annexB/built-ins/RegExp/legacy-accessors/rightContext/this-not-regexp-constructor.js	V8 fails it: RegExp.rightContext getter throws for property descriptor receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/legacy-accessors/rightContext/this-subclass-constructor.js	V8 fails it: RegExp.rightContext getter throws for subclass receiver Expected a TypeError to be thrown but no exception was thrown at all
+annexB/built-ins/RegExp/prototype/compile/this-cross-realm-instance.js	it needs another realm or agent
+annexB/built-ins/RegExp/prototype/compile/this-subclass-instance.js	V8 fails it: Expected a TypeError to be thrown but no exception was thrown at all
+staging/sm/RegExp/constructor-constructor.js	it needs another realm or agent
+staging/sm/RegExp/constructor-regexp.js	it needs another realm or agent
+staging/sm/RegExp/cross-compartment-getter.js	it needs another realm or agent
+staging/sm/RegExp/prototype-different-global.js	it needs another realm or agent
+staging/sm/RegExp/replace-trace.js	V8 fails it: Expected SameValue(?"get:global,get:exec,call:exec,get:result[length],get:result[0],get:result[index],get:result[groups],"?, ?"get:flags,set:lastIndex,get:exec,call:exec,get:result[0],get:exec,call:exec,get:result[length],get:result[0],get:result[index],get:result[groups],"?) to be true
+built-ins/String/prototype/match/cstm-matcher-on-bigint-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/match/cstm-matcher-on-boolean-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/match/cstm-matcher-on-number-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/match/cstm-matcher-on-string-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/matchAll/cstm-matchall-on-bigint-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/matchAll/cstm-matchall-on-number-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/matchAll/cstm-matchall-on-string-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/replace/cstm-replace-on-bigint-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/replace/cstm-replace-on-boolean-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/replace/cstm-replace-on-number-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/replace/cstm-replace-on-string-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/replaceAll/cstm-replaceall-on-bigint-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/replaceAll/cstm-replaceall-on-boolean-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/replaceAll/cstm-replaceall-on-number-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/replaceAll/cstm-replaceall-on-string-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/search/cstm-search-on-bigint-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/search/cstm-search-on-boolean-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/search/cstm-search-on-number-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/search/cstm-search-on-string-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/split/cstm-split-on-bigint-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/split/cstm-split-on-boolean-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/split/cstm-split-on-number-primitive.js	V8 fails it: should not be called
+built-ins/String/prototype/split/cstm-split-on-string-primitive.js	V8 fails it: should not be called

@@ -1,0 +1,39 @@
+-- Copyright 2026 The strike contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a match is, and that the matches in a text come to an end: after each, less of the text is left, or none.
+
+pub from Rattle.core.specs.Traits.Iterator use Lifted
+pub from Rattle.core.specs.Traits.Iterator.Ending use endless
+from Rattle.core.specs.Text.Str use IsRange
+from Rattle.core.specs.Traits.Iterator.Ending use Remaining
+from Rattle.strike.types use error-SearchError, regex-Match, regex-Matches
+from RattleGenerated.Prelude use Err, List, None, Ok, Option, Result, Some, cond, length, ℕ, ⊤, ◌-◌, ◌+◌, ◌<◌, ◌≡◌
+
+-- A match is a part of the text, from one place between two characters to another.
+abbrev pub Within : List ℕ → regex-Match → Type 0
+Within text found = IsRange text found.start found.end
+
+-- How much there is still to search: nothing once the matches have come to their end.
+abbrev pub left_of : regex-Matches → ℕ
+left_of it = cond it.is_done 0 (1 + (length it.text.now + 1 - it.at))
+
+abbrev pub Item : Type 0
+Item = Result regex-Match error-SearchError
+
+-- What one step gives: a match in the text, which stays the same, or an error.
+abbrev pub Gives_match : regex-Matches → Option Item → regex-Matches → Type 0
+Gives_match _ None _ = ⊤
+Gives_match before (Some (Ok found)) after =
+  left_of after < left_of before × Within before.text.now found × (after.text.now ≡ before.text.now)
+Gives_match before (Some (Err _)) after = left_of after < left_of before
+
+pub smaller : (before : regex-Matches) (x : Item) (after : regex-Matches) → Gives_match before (Some x) after → left_of after < left_of before
+smaller _ (Ok _) _ step = step.0
+smaller _ (Err _) _ step = step
+
+abbrev pub matches_left {ℓ} : Remaining (Lifted {ℓ} Gives_match)
+matches_left = record {
+  at_most = λ it. left_of it;
+  shrinks = λ before x after step _. smaller before x after step.lower;
+}

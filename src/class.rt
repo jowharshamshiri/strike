@@ -1,0 +1,677 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Character classes (§22.2.1 CharacterClass, ClassContents, B.1.2) and the character class escapes `\d \D \s \S
+//! \w \W \p{…} \P{…}` (§22.2.2.9). Without the `v` flag a class is ranges of characters; with it, a ClassSetExpression
+//! of nested classes, `--` difference, `&&` intersection and `\q{…}` strings. Classes that are open are kept in a list, so
+//! that nothing here calls itself.
+
+use crate::MAX_NESTING;
+use crate::error::{PatternError, PatternProblem as Problem};
+use crate::program::{Fold, Inst, Range, StringList, CharSet};
+use crate::read::{
+    END, Mode, Parser, char_at, character_escape, eat, fail, fold_of, grow, is_ascii_letter, is_digit, peek, plus,
+    progressed, skip,
+};
+use crate::sets::{
+    ClassValue, all_characters, canonical_set, chars_only, complement, difference, filter_strings, maybe_fold, normal,
+    normalize, single,
+};
+use crate::tree::Kind;
+use crate::unicode::{
+    MAX_CODE_POINT, Property, canonicalize, is_string_property, lone_property, property_set, property_strings,
+    property_with_value, white_space,
+};
+
+/// CharacterComplement (§22.2.2.9.6): the characters of AllCharacters under `mode` that `chars` does not hold.
+fn complement_of(p: &Parser, mode: Mode, chars: &[Range]) -> Vec<Range> {
+    difference(&all_characters(p.by_code_point, p.sets, mode.ignore_case), chars)
+}
+
+/// WordCharacters (§22.2.2.9.3): the ASCII word characters, and those that Canonicalize under `mode` takes to one. Without the
+/// `u` or the `v` flag it takes none to ASCII; with them U+017F to `s` and U+212A to `k`.
+fn word_characters(p: &Parser, mode: Mode) -> Vec<Range> {
+    let mut out = Vec::new();
+    out.push(Range { first: 0x30, last: 0x39 });
+    out.push(Range { first: 0x41, last: 0x5a });
+    out.push(Range { first: 0x5f, last: 0x5f });
+    out.push(Range { first: 0x61, last: 0x7a });
+    if fold_of(p, mode) == Fold::Simple {
+        out.push(Range { first: 0x17f, last: 0x17f });
+        out.push(Range { first: 0x212a, last: 0x212a });
+    }
+    out
+}
+
+/// Whether `unit` starts a CharacterClassEscape after `\`: `d D s S w W`, and in Unicode mode `p P`.
+pub(crate) fn is_class_escape(p: &Parser, unit: u32) -> bool {
+    unit == 0x64 || unit == 0x44 || unit == 0x73 || unit == 0x53 || unit == 0x77 || unit == 0x57
+        || (p.unicode && (unit == 0x70 || unit == 0x50))
+}
+
+/// Whether `unit` may be part of a property name or value: an ASCII letter, a digit or `_`.
+fn is_property_character(unit: u32) -> bool {
+    is_ascii_letter(unit) || is_digit(unit) || unit == 0x5f
+}
+
+/// The property that `\p{…}` or `\P{…}` names, after its letter, at `p.at`; `start` is where its `\` is.
+fn property_name(p: &mut Parser, pattern: &[u32], start: usize) -> Result<Escape, PatternError> {
+    if !eat(p, pattern, 0x7b) {
+        return fail(start, Problem::InvalidPropertyName);
+    }
+    let name_start = p.at;
+    'name: while p.at < pattern.len() && is_property_character(peek(pattern, p.at)) {
+        p.at += 1;
+    }
+    let name_end = p.at;
+    let mut lone = true;
+    let mut value_start = name_end;
+    let mut value_end = name_end;
+    if eat(p, pattern, 0x3d) {
+        lone = false;
+        value_start = p.at;
+        'value: while p.at < pattern.len() && is_property_character(peek(pattern, p.at)) {
+            p.at += 1;
+        }
+        value_end = p.at;
+    }
+    if !eat(p, pattern, 0x7d) {
+        return fail(start, Problem::InvalidPropertyName);
+    }
+    let found = if lone {
+        lone_property(pattern, name_start, name_end, p.sets)
+    } else {
+        property_with_value(pattern, name_start, name_end, value_start, value_end)
+    };
+    match found {
+        Some(property) => Ok(Escape::Property(property, lone)),
+        None => {
+            if lone && !p.sets && is_string_property(pattern, name_start, name_end) {
+                return fail(start, Problem::PropertyOfStrings);
+            }
+            fail(start, Problem::InvalidPropertyName)
+        }
+    }
+}
+
+/// A CharacterClassEscape, whichever its case.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    Digits,
+    Spaces,
+    Words,
+    /// A property, and whether it stands without a `=` and a value.
+    Property(Property, bool),
+}
+
+/// The CharacterClassEscape whose letter is at `p.at` (`\` at `start`), and whether it is the complement.
+fn read_escape(p: &mut Parser, pattern: &[u32], start: usize) -> Result<(Escape, bool), PatternError> {
+    let unit = peek(pattern, p.at);
+    skip(p, 1);
+    match unit {
+        0x64 => Ok((Escape::Digits, false)),
+        0x44 => Ok((Escape::Digits, true)),
+        0x73 => Ok((Escape::Spaces, false)),
+        0x53 => Ok((Escape::Spaces, true)),
+        0x77 => Ok((Escape::Words, false)),
+        0x57 => Ok((Escape::Words, true)),
+        0x70 => Ok((property_name(p, pattern, start)?, false)),
+        0x50 => Ok((property_name(p, pattern, start)?, true)),
+        _ => fail(start, Problem::Internal),
+    }
+}
+
+/// The set of a property before case is ignored; `at` is where its `\` is.
+fn property_value(p: &mut Parser, property: Property, at: usize) -> Result<ClassValue, PatternError> {
+    let Some(chars) = property_set(property) else { return fail(at, Problem::Internal) };
+    let Some(strings) = property_strings(property) else { return fail(at, Problem::Internal) };
+    let mut size = chars.len();
+    for string in &strings {
+        size = size.saturating_add(string.len());
+    }
+    grow(p, size, at)?;
+    Ok(normalize(chars, strings))
+}
+
+/// The set of an escape (§22.2.2.9 CompileToCharSet), and MayContainStrings; `at` is where its `\` is.
+fn escape_set(p: &mut Parser, mode: Mode, escape: Escape, negated: bool, at: usize) -> Result<(ClassValue, bool), PatternError> {
+    let strings = match escape {
+        Escape::Property(Property::Strings(_), _) => true,
+        _ => false,
+    };
+    if negated && strings {
+        return fail(at, Problem::NegatedStrings);
+    }
+    let value = match escape {
+        Escape::Digits => chars_only(single(0x30, 0x39)),
+        Escape::Spaces => chars_only(white_space()),
+        Escape::Words => maybe_fold(chars_only(word_characters(p, mode)), p.sets, mode.ignore_case),
+        // A lone General_Category value is the one set that MaybeSimpleCaseFolding does not apply to.
+        Escape::Property(Property::Category(i), true) => property_value(p, Property::Category(i), at)?,
+        Escape::Property(property, _) => maybe_fold(property_value(p, property, at)?, p.sets, mode.ignore_case),
+    };
+    if negated {
+        let complement = complement_of(p, mode, &value.chars);
+        grow(p, complement.len(), at)?;
+        return Ok((chars_only(complement), false));
+    }
+    Ok((value, strings))
+}
+
+/// The CharacterClassEscape whose letter is at `p.at` (`\` at `start`): its set and MayContainStrings.
+fn class_escape(p: &mut Parser, pattern: &[u32], mode: Mode, start: usize) -> Result<(ClassValue, bool), PatternError> {
+    let (escape, negated) = read_escape(p, pattern, start)?;
+    escape_set(p, mode, escape, negated, start)
+}
+
+/// A number for an escape under the flags that change its set.
+fn escape_key(escape: Escape, negated: bool, mode: Mode) -> usize {
+    let (kind, index) = match escape {
+        Escape::Digits => (0, 0),
+        Escape::Spaces => (0, 1),
+        Escape::Words => (0, 2),
+        Escape::Property(Property::Category(i), true) => (1, i),
+        Escape::Property(Property::Category(i), false) => (2, i),
+        Escape::Property(Property::Script(i), _) => (3, i),
+        Escape::Property(Property::Extension(i), _) => (4, i),
+        Escape::Property(Property::Binary(i), _) => (5, i),
+        Escape::Property(Property::Strings(i), _) => (6, i),
+    };
+    let flags = negated as usize * 4 + mode.ignore_case as usize * 2 + mode.backward as usize;
+    (index % 4096) * 64 + kind * 8 + flags
+}
+
+/// A ClassAtom outside the `v` flag: one character, or the set of a class escape.
+#[derive(Drop)]
+enum ClassAtom {
+    Char(u32),
+    Set(Vec<Range>),
+}
+
+/// ClassAtom (§22.2.1, B.1.2) at `p.at`, which is not `]`.
+fn class_atom(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<ClassAtom, PatternError> {
+    let start = p.at;
+    let unit = peek(pattern, start);
+    if unit == 0x5c {
+        skip(p, 1);
+        let next = peek(pattern, p.at);
+        if next == 0x62 {
+            skip(p, 1);
+            return Ok(ClassAtom::Char(0x08));
+        }
+        if p.unicode && next == 0x2d {
+            skip(p, 1);
+            return Ok(ClassAtom::Char(0x2d));
+        }
+        if is_class_escape(p, next) {
+            let (value, _) = class_escape(p, pattern, mode, start)?;
+            return Ok(ClassAtom::Set(value.chars));
+        }
+        if !p.unicode && next == 0x63 {
+            let after = peek(pattern, plus(p.at, 1));
+            if !(is_ascii_letter(after) || is_digit(after) || after == 0x5f) {
+                // ClassAtomNoDash :: `\` [lookahead = c]: the backslash itself, and `c` is read next.
+                return Ok(ClassAtom::Char(0x5c));
+            }
+        }
+        let code = character_escape(p, pattern, true)?;
+        return Ok(ClassAtom::Char(code));
+    }
+    let Some((code, width)) = char_at(pattern, start, p.unicode) else {
+        return fail(start, Problem::UnterminatedClass);
+    };
+    skip(p, width);
+    Ok(ClassAtom::Char(code))
+}
+
+/// The instruction that matches a character of `ranges`, or one not in them with `invert` (CharacterSetMatcher).
+fn set_inst(p: &mut Parser, mode: Mode, ranges: &[Range], invert: bool, at: usize) -> Result<Inst, PatternError> {
+    let canonical = canonical_set(ranges, fold_of(p, mode));
+    canonical_inst(p, mode, canonical, invert, at)
+}
+
+/// The instruction that matches a character whose canonical value is in `canonical`, or not in it with `invert`.
+fn canonical_inst(p: &mut Parser, mode: Mode, canonical: Vec<Range>, invert: bool, at: usize) -> Result<Inst, PatternError> {
+    let fold = fold_of(p, mode);
+    grow(p, canonical.len(), at)?;
+    if !invert && canonical.len() == 1 {
+        if let Some(&only) = canonical.get(0) {
+            if only.first == only.last {
+                return Ok(Inst::Char { value: only.first, fold, backward: mode.backward });
+            }
+        }
+    }
+    let set = p.char_sets.len();
+    p.char_sets.push(CharSet { ranges: canonical });
+    Ok(Inst::Set { set, invert, fold, backward: mode.backward })
+}
+
+/// The first character of `string`, or its last for a lookbehind: the one that is read first.
+pub(crate) fn key_of(string: &[u32], backward: bool) -> u32 {
+    let key = if backward { string.last() } else { string.first() };
+    match key {
+        Some(&key) => key,
+        None => 0,
+    }
+}
+
+/// What matches a set of the `v` flag (CompileAtom for a CharacterClass, §22.2.2.6): its strings of two or more characters,
+/// longest first, then its single characters, then the empty string if it holds it.
+fn value_kind(p: &mut Parser, mode: Mode, value: ClassValue, at: usize) -> Result<Kind, PatternError> {
+    let ClassValue { chars, strings } = value;
+    let set = set_inst(p, mode, &chars, false, at)?;
+    if strings.len() == 0 {
+        return Ok(Kind::One(set));
+    }
+    let fold = fold_of(p, mode);
+    let mut empty = false;
+    let mut keyed: Vec<(u64, Vec<u32>)> = Vec::new();
+    for string in &strings {
+        if string.len() == 0 {
+            empty = true;
+            continue;
+        }
+        grow(p, string.len(), at)?;
+        let mut canonical = Vec::new();
+        for &code in string {
+            canonical.push(canonicalize(code, fold));
+        }
+        let shortness = 0xffff_ffff - (canonical.len() as u64).min(0xffff_ffff);
+        keyed.push((key_of(&canonical, mode.backward) as u64 * 0x1_0000_0000 + shortness, canonical));
+    }
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut items: Vec<Vec<u32>> = Vec::new();
+    for (_, string) in keyed {
+        items.push(string);
+    }
+    let list = p.string_lists.len();
+    p.string_lists.push(StringList { items });
+    Ok(Kind::Strings { list, fold, backward: mode.backward, empty, set })
+}
+
+/// `.` (§22.2.2.6): any character, but for the line terminators without dotAll.
+pub(crate) fn dot(p: &mut Parser, mode: Mode, at: usize) -> Result<Kind, PatternError> {
+    let mut terminators = Vec::new();
+    if !mode.dot_all {
+        terminators.push(Range { first: 0x0a, last: 0x0a });
+        terminators.push(Range { first: 0x0d, last: 0x0d });
+        terminators.push(Range { first: 0x2028, last: 0x2029 });
+    }
+    Ok(Kind::One(set_inst(p, mode, &terminators, true, at)?))
+}
+
+/// `\` CharacterClassEscape outside a class (§22.2.2.6 AtomEscape): `\` at `start`, the letter at `p.at`. An escape that the
+/// pattern had before under the same flags has the same set.
+pub(crate) fn escape_kind(p: &mut Parser, pattern: &[u32], mode: Mode, start: usize) -> Result<Kind, PatternError> {
+    let (escape, negated) = read_escape(p, pattern, start)?;
+    let key = escape_key(escape, negated, mode);
+    for &(known, kind) in &p.escapes {
+        if known == key {
+            return Ok(kind);
+        }
+    }
+    let (value, _) = escape_set(p, mode, escape, negated, start)?;
+    let kind = value_kind(p, mode, value, start)?;
+    p.escapes.push((key, kind));
+    Ok(kind)
+}
+
+/// The characters of a class without the `v` flag, NonemptyClassRanges or nothing, up to and including `]` (§22.2.2.9
+/// CompileToCharSet, B.1.2 CharacterRangeOrUnion), in no order. `start` is where the class's `[` is.
+fn class_ranges(p: &mut Parser, pattern: &[u32], mode: Mode, start: usize) -> Result<Vec<Range>, PatternError> {
+    let mut set: Vec<Range> = Vec::new();
+    while p.at < pattern.len() {
+        let before = p.at;
+        if eat(p, pattern, 0x5d) {
+            return Ok(set);
+        }
+        let first = class_atom(p, pattern, mode)?;
+        let next = peek(pattern, plus(p.at, 1));
+        if peek(pattern, p.at) == 0x2d && next != 0x5d && next != END {
+            let dash = p.at;
+            skip(p, 1);
+            let second = class_atom(p, pattern, mode)?;
+            match (first, second) {
+                (ClassAtom::Char(low), ClassAtom::Char(high)) => {
+                    if low > high {
+                        return fail(dash, Problem::ClassRangeOutOfOrder);
+                    }
+                    set.push(Range { first: low, last: high });
+                }
+                (low, high) => {
+                    if p.unicode {
+                        return fail(dash, Problem::ClassRangeWithClass);
+                    }
+                    push_atom(&mut set, low);
+                    push_atom(&mut set, high);
+                    set.push(Range { first: 0x2d, last: 0x2d });
+                }
+            }
+        } else {
+            push_atom(&mut set, first);
+        }
+        progressed(p, pattern, before)?;
+    }
+    fail(start, Problem::UnterminatedClass)
+}
+
+fn push_atom(set: &mut Vec<Range>, atom: ClassAtom) {
+    match atom {
+        ClassAtom::Char(code) => set.push(Range { first: code, last: code }),
+        ClassAtom::Set(ranges) => set.extend_from_slice(&ranges),
+    }
+}
+
+/// A CharacterClass at `p.at` (its `[`): what matches it (CompileAtom, §22.2.2.6).
+pub(crate) fn class(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<Kind, PatternError> {
+    let start = p.at;
+    if p.sets {
+        let (value, negated) = class_set(p, pattern, mode)?;
+        if negated {
+            // CharacterComplement: a canonical value is always in AllCharacters, so it is in the complement if it is not in the set.
+            // That set stays as it is, since a lone General_Category value in it is not folded.
+            return Ok(Kind::One(canonical_inst(p, mode, value.chars, true, start)?));
+        }
+        return value_kind(p, mode, value, start);
+    }
+    skip(p, 1);
+    let negated = eat(p, pattern, 0x5e);
+    let ranges = normal(class_ranges(p, pattern, mode, start)?);
+    Ok(Kind::One(set_inst(p, mode, &ranges, negated, start)?))
+}
+
+/// Whether `unit` is a ClassSetSyntaxCharacter: one of `( ) [ ] { } / - \ |`.
+fn is_class_set_syntax(unit: u32) -> bool {
+    unit == 0x28 || unit == 0x29 || unit == 0x5b || unit == 0x5d || unit == 0x7b || unit == 0x7d || unit == 0x2f
+        || unit == 0x2d || unit == 0x5c || unit == 0x7c
+}
+
+/// Whether `unit` doubled is a ClassSetReservedDoublePunctuator.
+fn is_double_punctuator(unit: u32) -> bool {
+    unit == 0x26 || unit == 0x21 || unit == 0x23 || unit == 0x24 || unit == 0x25 || unit == 0x2a || unit == 0x2b
+        || unit == 0x2c || unit == 0x2e || unit == 0x3a || unit == 0x3b || unit == 0x3c || unit == 0x3d
+        || unit == 0x3e || unit == 0x3f || unit == 0x40 || unit == 0x5e || unit == 0x60 || unit == 0x7e
+}
+
+/// Whether `unit` is a ClassSetReservedPunctuator: one of ``& - ! # % , : ; < = > @ ` ~``.
+fn is_reserved_punctuator(unit: u32) -> bool {
+    unit == 0x26 || unit == 0x2d || unit == 0x21 || unit == 0x23 || unit == 0x25 || unit == 0x2c || unit == 0x3a
+        || unit == 0x3b || unit == 0x3c || unit == 0x3d || unit == 0x3e || unit == 0x40 || unit == 0x60
+        || unit == 0x7e
+}
+
+/// Whether the code unit `unit` is at `at` and again after it.
+fn doubled(pattern: &[u32], at: usize, unit: u32) -> bool {
+    peek(pattern, at) == unit && peek(pattern, plus(at, 1)) == unit
+}
+
+/// ClassSetCharacter (§22.2.1) at `p.at`: its character value.
+fn class_set_character(p: &mut Parser, pattern: &[u32]) -> Result<u32, PatternError> {
+    let start = p.at;
+    let unit = peek(pattern, start);
+    if unit == 0x5c {
+        let next = peek(pattern, plus(start, 1));
+        if is_reserved_punctuator(next) {
+            skip(p, 2);
+            return Ok(next);
+        }
+        if next == 0x62 {
+            skip(p, 2);
+            return Ok(0x08);
+        }
+        skip(p, 1);
+        return character_escape(p, pattern, false);
+    }
+    if unit == END {
+        return fail(start, Problem::UnterminatedClass);
+    }
+    if is_class_set_syntax(unit) || (is_double_punctuator(unit) && doubled(pattern, start, unit)) {
+        return fail(start, Problem::InvalidClassSetCharacter);
+    }
+    let Some((code, width)) = char_at(pattern, start, true) else {
+        return fail(start, Problem::UnterminatedClass);
+    };
+    skip(p, width);
+    Ok(code)
+}
+
+/// A ClassSetOperand of the `v` flag that is no nested class, with MayContainStrings, and its character if it was a
+/// ClassSetCharacter (the start of a range).
+#[derive(Drop)]
+struct Operand {
+    value: ClassValue,
+    strings: bool,
+    character: Option<u32>,
+}
+
+/// ClassStringDisjunction after its `\q{`, up to and including `}`; `start` is where its `\` is.
+fn string_disjunction(p: &mut Parser, pattern: &[u32], mode: Mode, start: usize) -> Result<Operand, PatternError> {
+    let mut strings: Vec<Vec<u32>> = Vec::new();
+    let mut current: Vec<u32> = Vec::new();
+    let mut may_contain = false;
+    while p.at < pattern.len() {
+        let before = p.at;
+        let unit = peek(pattern, before);
+        if unit == 0x7d || unit == 0x7c {
+            skip(p, 1);
+            may_contain = may_contain || current.len() != 1;
+            strings.push(current);
+            current = Vec::new();
+            if unit == 0x7d {
+                let value = maybe_fold(normalize(Vec::new(), strings), p.sets, mode.ignore_case);
+                return Ok(Operand { value, strings: may_contain, character: None });
+            }
+        } else {
+            let code = class_set_character(p, pattern)?;
+            current.push(code);
+        }
+        progressed(p, pattern, before)?;
+    }
+    fail(start, Problem::UnterminatedClass)
+}
+
+/// ClassSetOperand (§22.2.1) at `p.at`, which is not `[`.
+fn class_set_operand(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<Operand, PatternError> {
+    let start = p.at;
+    if peek(pattern, start) == 0x5c {
+        let next = peek(pattern, plus(start, 1));
+        if is_class_escape(p, next) {
+            skip(p, 1);
+            let (value, strings) = class_escape(p, pattern, mode, start)?;
+            return Ok(Operand { value, strings, character: None });
+        }
+        if next == 0x71 && peek(pattern, plus(start, 2)) == 0x7b {
+            skip(p, 3);
+            return string_disjunction(p, pattern, mode, start);
+        }
+    }
+    let code = class_set_character(p, pattern)?;
+    let folded = canonicalize(code, fold_of(p, mode));
+    Ok(Operand { value: chars_only(single(folded, folded)), strings: false, character: Some(code) })
+}
+
+/// A ClassSetRange whose first character `low` has been read, at its `-`: the set it stands for.
+fn class_set_range(p: &mut Parser, pattern: &[u32], mode: Mode, low: u32) -> Result<ClassValue, PatternError> {
+    let dash = p.at;
+    skip(p, 1);
+    let high = class_set_character(p, pattern)?;
+    if low > high {
+        return fail(dash, Problem::ClassRangeOutOfOrder);
+    }
+    Ok(maybe_fold(chars_only(single(low, high)), p.sets, mode.ignore_case))
+}
+
+/// Whether a single `-` (a range, not the `--` operator) is at `at`.
+fn range_dash(pattern: &[u32], at: usize) -> bool {
+    peek(pattern, at) == 0x2d && peek(pattern, plus(at, 1)) != 0x2d
+}
+
+/// How the operands of a class of the `v` flag come together, once it is known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operator {
+    /// No operand has been read.
+    None,
+    /// One has, and nothing after it.
+    Unknown,
+    Union,
+    Intersection,
+    Subtraction,
+}
+
+/// A class of the `v` flag that is open. Its characters are `chars` less `without`, both in no order: an intersection adds to
+/// `without` what each operand does not hold, so that no operand costs more than its own size.
+#[derive(Drop)]
+struct OpenClass {
+    /// Where its `[` is.
+    start: usize,
+    negated: bool,
+    operator: Operator,
+    chars: Vec<Range>,
+    without: Vec<Range>,
+    /// In order but for a union, which may also have some twice.
+    strings: Vec<Vec<u32>>,
+    strings_without: Vec<Vec<u32>>,
+    /// MayContainStrings.
+    may_contain: bool,
+}
+
+/// Opens the class at `p.at`, its `[`.
+fn open_class(p: &mut Parser, pattern: &[u32]) -> OpenClass {
+    let start = p.at;
+    skip(p, 1);
+    let negated = eat(p, pattern, 0x5e);
+    OpenClass {
+        start,
+        negated,
+        operator: Operator::None,
+        chars: Vec::new(),
+        without: Vec::new(),
+        strings: Vec::new(),
+        strings_without: Vec::new(),
+        may_contain: false,
+    }
+}
+
+/// Takes an operand into `open`.
+fn add_operand(open: &mut OpenClass, value: ClassValue, may_contain: bool) {
+    let ClassValue { chars, strings } = value;
+    match open.operator {
+        Operator::Intersection => {
+            open.without.extend_from_slice(&complement(&chars, MAX_CODE_POINT));
+            open.strings = filter_strings(&open.strings, &strings, true);
+            open.may_contain = open.may_contain && may_contain;
+        }
+        Operator::Subtraction => {
+            open.without.extend_from_slice(&chars);
+            for string in strings {
+                open.strings_without.push(string);
+            }
+        }
+        _ => {
+            if open.operator == Operator::None {
+                open.operator = Operator::Unknown;
+            }
+            open.chars.extend_from_slice(&chars);
+            for string in strings {
+                open.strings.push(string);
+            }
+            open.may_contain = open.may_contain || may_contain;
+        }
+    }
+}
+
+/// The set of a class that has been read, without its complement.
+fn value_of(open: OpenClass) -> ClassValue {
+    let OpenClass { start: _, negated: _, operator: _, chars, without, strings, strings_without, may_contain: _ } = open;
+    let all = normalize(chars, strings);
+    let less = normalize(without, strings_without);
+    ClassValue { chars: difference(&all.chars, &less.chars), strings: filter_strings(&all.strings, &less.strings, false) }
+}
+
+/// What has been read of a class of the `v` flag, and so what may come next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// After `[`: an operand or `]`.
+    FirstOperand,
+    /// After an operand: an operator, an operand of a union, or `]`.
+    Operator,
+    /// After an operator.
+    Operand,
+}
+
+/// A CharacterClass with the `v` flag at `p.at`: its set (a ClassSetExpression or nothing), and whether it is to be inverted.
+fn class_set(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<(ClassValue, bool), PatternError> {
+    let mut outer: Vec<OpenClass> = Vec::new();
+    let mut open = open_class(p, pattern);
+    let mut next = Next::FirstOperand;
+    'class: while p.at < pattern.len() {
+        let before = p.at;
+        if next != Next::Operand && eat(p, pattern, 0x5d) {
+            let negated = open.negated;
+            let may_contain = open.may_contain;
+            let start = open.start;
+            if negated && may_contain {
+                return fail(start, Problem::NegatedStrings);
+            }
+            let value = value_of(open);
+            let Some(around) = outer.pop() else { return Ok((value, negated)) };
+            open = around;
+            let value = if negated { chars_only(complement_of(p, mode, &value.chars)) } else { value };
+            grow(p, value.chars.len(), start)?;
+            add_operand(&mut open, value, may_contain);
+            next = Next::Operator;
+            progressed(p, pattern, before)?;
+            continue 'class;
+        }
+        if next == Next::Operator {
+            let intersects = doubled(pattern, before, 0x26);
+            let subtracts = doubled(pattern, before, 0x2d);
+            if open.operator == Operator::Unknown {
+                open.operator =
+                    if intersects { Operator::Intersection } else if subtracts { Operator::Subtraction } else { Operator::Union };
+            }
+            let is_right = match open.operator {
+                Operator::Intersection => intersects,
+                Operator::Subtraction => subtracts,
+                _ => !intersects && !subtracts,
+            };
+            if !is_right {
+                return fail(before, Problem::InvalidClassSetOperation);
+            }
+            if intersects || subtracts {
+                skip(p, 2);
+                if intersects && peek(pattern, p.at) == 0x26 {
+                    return fail(p.at, Problem::InvalidClassSetOperation);
+                }
+                next = Next::Operand;
+                progressed(p, pattern, before)?;
+                continue 'class;
+            }
+        }
+        if peek(pattern, before) == 0x5b {
+            outer.push(open);
+            if outer.len() >= MAX_NESTING {
+                return fail(before, Problem::TooDeep);
+            }
+            open = open_class(p, pattern);
+            next = Next::FirstOperand;
+            progressed(p, pattern, before)?;
+            continue 'class;
+        }
+        let Operand { value, strings, character } = class_set_operand(p, pattern, mode)?;
+        let mut value = value;
+        if let Some(low) = character {
+            if (open.operator == Operator::None || open.operator == Operator::Union) && range_dash(pattern, p.at) {
+                value = class_set_range(p, pattern, mode, low)?;
+                open.operator = Operator::Union;
+            }
+        }
+        add_operand(&mut open, value, strings);
+        next = Next::Operator;
+        progressed(p, pattern, before)?;
+    }
+    if next == Next::Operator {
+        return fail(open.start, Problem::UnterminatedClass);
+    }
+    fail(p.at, Problem::UnterminatedClass)
+}

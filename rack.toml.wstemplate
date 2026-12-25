@@ -1,0 +1,10 @@
+schema = 1
+name = "strike"
+kind = "lib"
+version = "{{ project.version }}"
+toolchain = "0.3.58"
+description = "Regular expressions as JavaScript has them (ECMA-262, 2026 edition): search text, take its parts by name, replace and split, with a limit on the steps that a search takes"
+homepage = "https://github.com/jowharshamshiri/strike"
+license = "Apache-2.0"
+
+[dependencies]

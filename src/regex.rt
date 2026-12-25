@@ -1,0 +1,301 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A pattern, its searches of a `&str`, and what they find.
+
+use crate::error::{PatternError, SearchError};
+use crate::limits::Limits;
+use crate::matcher::{Captures, Machine, Text, next_place, search};
+use crate::program::Program;
+use crate::replace::{append_parts, read_template};
+use crate::tree::{compile, read_flags};
+
+/// A compiled pattern, with the limits of its searches.
+#[derive(Drop)]
+pub struct Regex {
+    program: Program,
+    limits: Limits,
+}
+
+impl Regex {
+    /// Compiles `pattern` with `flags`, any of `i m s u v`.
+    pub fn new(pattern: &str, flags: &str) -> Result<Regex, PatternError> {
+        let flags = read_flags(flags)?;
+        let mut characters: Vec<u32> = Vec::new();
+        for c in pattern.chars() {
+            characters.push(c as u32);
+        }
+        match compile(&characters, flags, true) {
+            Ok(program) => Ok(Regex { program, limits: Limits::new() }),
+            Err(error) => Err(PatternError::new(byte_of(pattern, error.at()), error.problem())),
+        }
+    }
+
+    /// The same pattern with other limits.
+    pub fn with_limits(self, limits: Limits) -> Regex {
+        let Regex { program, limits: _ } = self;
+        Regex { program, limits }
+    }
+
+    /// Whether the pattern matches anywhere in `text`.
+    pub fn is_match(&self, text: &str) -> Result<bool, SearchError> {
+        Ok(self.find(text)?.is_some())
+    }
+
+    /// The first match in `text`.
+    pub fn find<'r, 't>(&'r self, text: &'t str) -> Result<Option<Match<'r, 't>>, SearchError>
+        ensures within { (found : types.regex-Match) → result ≡ Ok (Some found) → specs.Within text.now found }
+    {
+        self.find_at(text, 0)
+    }
+
+    /// The first match that starts at byte `start` or after it. What is before `start` still counts for `^`, `\b` and lookbehind.
+    pub fn find_at<'r, 't>(&'r self, text: &'t str, start: usize) -> Result<Option<Match<'r, 't>>, SearchError>
+        ensures within { (found : types.regex-Match) → result ≡ Ok (Some found) → specs.Within text.now found }
+    {
+        if !text.is_char_boundary(start) {
+            return Err(SearchError::InvalidStart);
+        }
+        let mut machine = Machine::new();
+        let mut steps = self.limits.steps_for(text.len());
+        let memory = self.limits.memory_for(text.len());
+        let input = Text::Utf8(text.as_bytes());
+        match search(&self.program, input, &mut machine, start, false, &mut steps, memory)? {
+            Some(captures) => Ok(Some(Match::new(&self.program, text, captures)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every match in `text` from left to right, none of which overlap.
+    pub fn matches<'r, 't>(&'r self, text: &'t str) -> Matches<'r, 't>
+        ensures ends { specs.left_of result < specs.endless }
+        ensures same { result.text.now ≡ text.now }
+    {
+        Matches {
+            program: &self.program,
+            text,
+            machine: Machine::new(),
+            steps: self.limits.steps_for(text.len()),
+            memory: self.limits.memory_for(text.len()),
+            at: 0,
+            is_done: false,
+        }
+    }
+
+    /// `text` with the first match replaced by `by`.
+    pub fn replace(&self, text: &str, by: &str) -> Result<String, SearchError> {
+        self.replaced(text, by, true)
+    }
+
+    /// `text` with every match replaced by `by`.
+    pub fn replace_all(&self, text: &str, by: &str) -> Result<String, SearchError> {
+        self.replaced(text, by, false)
+    }
+
+    fn replaced(&self, text: &str, by: &str, only_first: bool) -> Result<String, SearchError> {
+        let parts = read_template(&self.program, by);
+        let mut out = String::new();
+        let mut kept: usize = 0;
+        let mut matches = self.matches(text);
+        'matches: while !matches.is_done {
+            let found = match matches.next() {
+                Some(found) => found?,
+                None => break,
+            };
+            append(&mut out, between(text, kept, found.start), matches.memory)?;
+            append_parts(&mut out, &parts, &found, &mut matches.steps, matches.memory)?;
+            kept = found.end;
+            if only_first {
+                break;
+            }
+        }
+        append(&mut out, between(text, kept, text.len()), matches.memory)?;
+        Ok(out)
+    }
+
+    /// The parts of `text` between its matches. A match that is empty parts two characters, and never cuts at the start or the end.
+    pub fn split<'t>(&self, text: &'t str) -> Result<Vec<&'t str>, SearchError> {
+        let mut out: Vec<&'t str> = Vec::new();
+        let mut kept: usize = 0;
+        let mut matches = self.matches(text);
+        'matches: while !matches.is_done {
+            let found = match matches.next() {
+                Some(found) => found?,
+                None => break,
+            };
+            if found.start == found.end && (found.start == kept || found.start == text.len()) {
+                continue;
+            }
+            out.push(between(text, kept, found.start));
+            kept = found.end;
+        }
+        out.push(between(text, kept, text.len()));
+        Ok(out)
+    }
+
+    /// How many groups the pattern has, without the whole match.
+    pub fn group_count(&self) -> usize {
+        self.program.group_count
+    }
+
+    /// The name of each group, by its number. The first, for the whole match, is None, as for a group without a name.
+    pub fn group_names(&self) -> Vec<Option<&str>> {
+        self.program.group_names()
+    }
+}
+
+/// The byte of `text` where its character number `index` starts.
+fn byte_of(text: &str, index: usize) -> usize {
+    let mut at: usize = 0;
+    let mut left = index;
+    for c in text.chars() {
+        if left == 0 {
+            break;
+        }
+        left -= 1;
+        at = at.saturating_add(c.len_utf8());
+    }
+    at
+}
+
+/// `text` from one place to another, both of which are between characters.
+pub(crate) fn between<'t>(text: &'t str, start: usize, end: usize) -> &'t str {
+    match text.get(start..end) {
+        Some(part) => part,
+        None => "",
+    }
+}
+
+/// Appends `more` to a text that is made, which counts for the memory that a call may take.
+pub(crate) fn append(out: &mut String, more: &str, memory: usize) -> Result<(), SearchError> {
+    if out.len().saturating_add(more.len()) > memory {
+        return Err(SearchError::TooMuchMemory);
+    }
+    out.push_str(more);
+    Ok(())
+}
+
+/// A match: where it is, and its groups.
+#[derive(Drop)]
+pub struct Match<'r, 't> {
+    program: &'r Program,
+    text: &'t str,
+    found: &'t str,
+    start: usize,
+    end: usize,
+    captures: Captures,
+}
+
+impl<'r, 't> Match<'r, 't> {
+    /// What `captures` say of `text`, where the whole match has to be a part of the text.
+    fn new(program: &'r Program, text: &'t str, captures: Captures) -> Result<Match<'r, 't>, SearchError>
+        ensures within { (found : types.regex-Match) → result ≡ Ok found → specs.Within text.now found }
+    {
+        let Some(&Some((start, end))) = captures.get(0) else { return Err(SearchError::Internal) };
+        let Some(found) = text.get(start..end) else { return Err(SearchError::Internal) };
+        Ok(Match { program, text, found, start, end, captures })
+    }
+
+    /// The byte where it starts.
+    pub fn start(&self) -> usize
+        ensures value { result ≡ self.now.start }
+    {
+        self.start
+    }
+
+    /// The byte after its last.
+    pub fn end(&self) -> usize
+        ensures value { result ≡ self.now.end }
+    {
+        self.end
+    }
+
+    /// The text that matched.
+    pub fn as_str(&self) -> &'t str {
+        self.found
+    }
+
+    /// The text of group `number`, where 0 is the whole match, or None if it took no part or there is none.
+    pub fn group(&self, number: usize) -> Option<&'t str> {
+        let (start, end) = self.group_range(number)?;
+        self.text.get(start..end)
+    }
+
+    /// Where group `number` starts and ends.
+    pub fn group_range(&self, number: usize) -> Option<(usize, usize)> {
+        match self.captures.get(number) {
+            Some(&range) => range,
+            None => None,
+        }
+    }
+
+    /// The text of the group named `name`, or None if it took no part or there is none. Of several groups with the name it is the
+    /// one that took part.
+    pub fn name(&self, name: &str) -> Option<&'t str> {
+        self.named(self.program.find_name(name)?)
+    }
+
+    /// The text of the group with the name number `index`.
+    pub(crate) fn named(&self, index: usize) -> Option<&'t str> {
+        for &group in &self.program.names.get(index)?.groups {
+            if let Some(text) = self.group(group) {
+                return Some(text);
+            }
+        }
+        None
+    }
+
+    /// The text before the match and the text after it.
+    pub(crate) fn around(&self) -> (&'t str, &'t str) {
+        (between(self.text, 0, self.start), between(self.text, self.end, self.text.len()))
+    }
+}
+
+/// The matches in a text. After an error there are no more.
+#[derive(Drop)]
+pub struct Matches<'r, 't> {
+    program: &'r Program,
+    text: &'t str,
+    machine: Machine,
+    /// The steps that are left for all matches together.
+    steps: u64,
+    memory: usize,
+    /// Where the next search starts.
+    at: usize,
+    is_done: bool,
+}
+
+impl<'r, 't> Iterator for Matches<'r, 't> {
+    type Item = Result<Match<'r, 't>, SearchError>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_match };
+    ghost remaining = { specs.matches_left };
+
+    fn next(&mut self) -> Option<Result<Match<'r, 't>, SearchError>> {
+        if self.is_done {
+            return None;
+        }
+        let input = Text::Utf8(self.text.as_bytes());
+        let found = search(self.program, input, &mut self.machine, self.at, false, &mut self.steps, self.memory);
+        let found = match found {
+            Ok(Some(captures)) => Match::new(self.program, self.text, captures),
+            Ok(None) => {
+                self.is_done = true;
+                return None;
+            }
+            Err(error) => Err(error),
+        };
+        match &found {
+            Ok(found) => {
+                // After an empty match the next one starts a character later, or never at the end of the text.
+                let next = if found.end > found.start { Some(found.end) } else { next_place(self.program, input, found.end) };
+                match next {
+                    Some(next) if next > self.at && next <= self.text.len() => self.at = next,
+                    _ => self.is_done = true,
+                }
+            }
+            Err(_) => self.is_done = true,
+        }
+        Some(found)
+    }
+}

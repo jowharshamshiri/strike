@@ -1,0 +1,809 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Patterns and texts with the groups they give (many from ECMA-262's own examples and from Test262's built-ins/RegExp), patterns
+//! that are refused, and what the limits do.
+
+use crate::{
+    Limits, MAX_NESTING, MAX_PROGRAM, PatternError, PatternProblem as Problem, Regex, SearchError, UNICODE_VERSION, escape, utf16,
+};
+
+type Captures = Vec<Option<(usize, usize)>>;
+
+const MEMORY: usize = 1 << 26;
+
+#[partial]
+fn units(text: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for &b in text {
+        out.push(b as u16);
+    }
+    out
+}
+
+#[partial]
+fn as_str(text: &[u8]) -> &str {
+    std::str::from_utf8(text).unwrap()
+}
+
+#[partial]
+fn compiled(pattern: &[u16], flags: &[u8]) -> utf16::Regex {
+    utf16::Regex::new(pattern, as_str(flags)).ok().unwrap()
+}
+
+/// The captures of the first match of `pattern` in `input`.
+#[partial]
+fn search_units(pattern: &[u16], flags: &[u8], input: &[u16]) -> Option<Captures> {
+    let mut steps: u64 = 10_000_000;
+    compiled(pattern, flags).find_at(input, 0, &mut steps, MEMORY).unwrap()
+}
+
+/// The same for ASCII, where a search of the `&str` has to say the same.
+#[partial]
+fn search(pattern: &[u8], flags: &[u8], input: &[u8]) -> Option<Captures> {
+    let found = search_units(&units(pattern), flags, &units(input));
+    let regex = Regex::new(as_str(pattern), as_str(flags)).ok().unwrap();
+    match (regex.find(as_str(input)).unwrap(), &found) {
+        (Some(a), Some(b)) => {
+            for i in 0..b.len() {
+                assert!(a.group_range(i) == b[i]);
+            }
+        }
+        (None, None) => {}
+        _ => panic!("the two texts differ"),
+    }
+    found
+}
+
+#[partial]
+fn matches(pattern: &[u8], flags: &[u8], input: &[u8]) -> bool {
+    search(pattern, flags, input).is_some()
+}
+
+#[partial]
+fn matches_units(pattern: &[u16], flags: &[u8], input: &[u16]) -> bool {
+    search_units(pattern, flags, input).is_some()
+}
+
+/// Whether the captures are exactly `expected`, with None as (usize::MAX, usize::MAX).
+#[partial]
+fn same(captures: &Captures, expected: &[(usize, usize)]) -> bool {
+    if captures.len() != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        let want = expected[i];
+        let got = match captures[i] {
+            Some(pair) => pair,
+            None => (usize::MAX, usize::MAX),
+        };
+        if got != want {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const U: (usize, usize) = (usize::MAX, usize::MAX);
+
+#[partial]
+fn problem(pattern: &[u8], flags: &[u8]) -> Option<Problem> {
+    error(as_str(pattern), as_str(flags)).map(|it| it.problem())
+}
+
+#[partial]
+fn error(pattern: &str, flags: &str) -> Option<PatternError> {
+    Regex::new(pattern, flags).err()
+}
+
+#[partial]
+fn compiles(pattern: &[u8], flags: &[u8]) -> bool {
+    problem(pattern, flags).is_none()
+}
+
+#[test]
+#[partial]
+fn alternatives_take_the_first_that_matches() {
+    assert!(same(&search(b"a|ab", b"", b"abc").unwrap(), &[(0, 1)]));
+    let captures = search(b"((a)|(ab))((c)|(bc))", b"", b"abc").unwrap();
+    assert!(same(&captures, &[(0, 3), (0, 1), (0, 1), U, (1, 3), U, (1, 3)]));
+}
+
+#[test]
+#[partial]
+fn greedy_and_lazy_quantifiers() {
+    assert!(same(&search(b"a[a-z]{2,4}", b"", b"abcdefghi").unwrap(), &[(0, 5)]));
+    assert!(same(&search(b"a[a-z]{2,4}?", b"", b"abcdefghi").unwrap(), &[(0, 3)]));
+    assert!(same(&search(b"(aa|aabaac|ba|b|c)*", b"", b"aabaac").unwrap(), &[(0, 4), (2, 4)]));
+    assert!(same(&search(b"x+?", b"", b"xxx").unwrap(), &[(0, 1)]));
+    assert!(same(&search(b"x??y", b"", b"xy").unwrap(), &[(0, 2)]));
+    assert!(same(&search(b"x{2}", b"", b"xxx").unwrap(), &[(0, 2)]));
+    assert!(same(&search(b"(?:ab)+", b"", b"ababx").unwrap(), &[(0, 4)]));
+    assert!(same(&search(b"x{2,}", b"", b"xxxx").unwrap(), &[(0, 4)]));
+    assert!(search(b"x{3}", b"", b"xx").is_none());
+    assert!(same(&search(b"^(a+)\\1*,\\1+$", b"", b"aaaaaaaaaa,aaaaaaaaaaaaaaa").unwrap(), &[(0, 26), (0, 5)]));
+}
+
+#[test]
+#[partial]
+fn each_iteration_resets_its_captures() {
+    let captures = search(b"(z)((a+)?(b+)?(c))*", b"", b"zaacbbbcac").unwrap();
+    assert!(same(&captures, &[(0, 10), (0, 1), (8, 10), (8, 9), U, (9, 10)]));
+}
+
+#[test]
+#[partial]
+fn empty_iterations_end_a_quantifier() {
+    assert!(same(&search(b"(a*)*", b"", b"b").unwrap(), &[(0, 0), U]));
+    assert!(same(&search(b"(a*)b\\1+", b"", b"baaaac").unwrap(), &[(0, 1), (0, 0)]));
+    assert!(same(&search(b"(?:a|)+b", b"", b"aab").unwrap(), &[(0, 3)]));
+}
+
+#[test]
+#[partial]
+fn quantifier_bounds_beyond_any_count() {
+    assert!(search(b"b{9007199254740991}", b"u", b"").is_none());
+    assert!(search(b"b{9007199254740991,}?", b"", b"a").is_none());
+    assert!(search(b"b{9007199254740991,9007199254740991}", b"", b"b").is_none());
+    assert!(compiles(b"a{99999999999999999999,99999999999999999999}", b""));
+    assert!(problem(b"a{99999999999999999999,99999999999999999998}", b"") == Some(Problem::QuantifierOutOfOrder));
+    assert!(same(&search(b"a{0}b", b"", b"ab").unwrap(), &[(1, 2)]));
+}
+
+#[test]
+#[partial]
+fn line_assertions() {
+    assert!(same(&search(b"^b", b"m", b"a\nb").unwrap(), &[(2, 3)]));
+    assert!(search(b"^b", b"", b"a\nb").is_none());
+    assert!(same(&search(b"a$", b"m", b"a\nb").unwrap(), &[(0, 1)]));
+    assert!(search(b"a$", b"", b"a\nb").is_none());
+    assert!(same(&search(b"(?m:^b)", b"", b"a\rb").unwrap(), &[(2, 3)]));
+}
+
+#[test]
+#[partial]
+fn word_boundaries() {
+    assert!(same(&search(b"\\bfoo\\b", b"", b"a foo b").unwrap(), &[(2, 5)]));
+    assert!(search(b"\\bfoo\\b", b"", b"afoo").is_none());
+    assert!(same(&search(b"\\Boo", b"", b"foo").unwrap(), &[(1, 3)]));
+    // U+017F folds to `s`, a word character, only with ignoreCase in Unicode mode (WordCharacters).
+    let input: [u16; 2] = [0x20, 0x17f];
+    assert!(matches_units(&units(b"\\b"), b"iu", &input));
+    assert!(!matches_units(&units(b"\\b"), b"i", &input));
+    assert!(!matches_units(&units(b"\\W"), b"iu", &[0x17f]));
+    assert!(matches_units(&units(b"\\W"), b"i", &[0x17f]));
+}
+
+#[test]
+#[partial]
+fn lookahead() {
+    assert!(same(&search(b"(?=(a+))", b"", b"baaabac").unwrap(), &[(1, 1), (1, 4)]));
+    assert!(same(&search(b"(?=(a+))a*b\\1", b"", b"baaabac").unwrap(), &[(3, 6), (3, 4)]));
+    let captures = search(b"(.*?)a(?!(a+)b\\2c)\\2(.*)", b"", b"baaabaac").unwrap();
+    assert!(same(&captures, &[(0, 8), (0, 2), U, (3, 8)]));
+}
+
+#[test]
+#[partial]
+fn lookbehind_matches_backward() {
+    assert!(same(&search(b"(?<=(c))def", b"", b"abcdef").unwrap(), &[(3, 6), (2, 3)]));
+    assert!(same(&search(b"(?<=(\\w){3})def", b"", b"abcdef").unwrap(), &[(3, 6), (0, 1)]));
+    assert!(same(&search(b"(?<=(bc)|(cd)).", b"", b"abcdef").unwrap(), &[(3, 4), (1, 3), U]));
+    assert!(same(&search(b"(?<=([ab]{1,2})\\D|(abc))\\w", b"", b"abcdef").unwrap(), &[(2, 3), (0, 1), U]));
+    assert!(same(&search(b"\\D(?<=([ab]+))(\\w)", b"", b"abcdef").unwrap(), &[(0, 2), (0, 1), (1, 2)]));
+    assert!(same(&search(b"(?<=(\\d+)(\\d+))$", b"", b"1053").unwrap(), &[(4, 4), (0, 1), (1, 4)]));
+    assert!(same(&search(b"(?<!abc)\\w\\w\\w", b"", b"abcdef").unwrap(), &[(0, 3)]));
+    assert!(search(b"(?<!b)c", b"", b"bc").is_none());
+}
+
+#[test]
+#[partial]
+fn backreferences_in_lookbehind() {
+    assert!(same(&search(b"(.)(?<=(\\1\\1))", b"", b"abb").unwrap(), &[(2, 3), (2, 3), (1, 3)]));
+    assert!(same(&search(b"(.)(?<=(\\1\\1))", b"i", b"abB").unwrap(), &[(2, 3), (2, 3), (1, 3)]));
+    assert!(same(&search(b"((\\w)\\w)(?<=\\1\\2\\1)", b"i", b"aabAaBa").unwrap(), &[(4, 6), (4, 6), (4, 5)]));
+    assert!(same(&search(b"(..)(?<=\\1\\1\\1)", b"", b"fababab").unwrap(), &[(5, 7), (5, 7)]));
+    assert!(search(b"(..)(?<=\\1\\1\\1)", b"", b"fabxbab").is_none());
+}
+
+#[test]
+#[partial]
+fn backreferences() {
+    assert!(same(&search(b"(a)\\1", b"", b"baa").unwrap(), &[(1, 3), (1, 2)]));
+    assert!(same(&search(b"\\1(a)", b"", b"aa").unwrap(), &[(0, 1), (0, 1)]));
+    assert!(search(b"(a)\\1", b"", b"aA").is_none());
+    assert!(matches(b"(a)\\1", b"i", b"aA"));
+    // Outside Unicode mode a number above the group count is a legacy octal escape, or `8` or `9` itself.
+    assert!(matches(b"\\1", b"", b"\x01"));
+    assert!(matches(b"\\8", b"", b"8"));
+    assert!(matches(b"(a)\\11", b"", b"a\x09"));
+    assert!(problem(b"\\1", b"u") == Some(Problem::InvalidBackReference));
+}
+
+#[test]
+#[partial]
+fn modifiers() {
+    assert!(matches(b"^(?i:a)b$", b"", b"Ab"));
+    assert!(!matches(b"^(?i:a)b$", b"", b"AB"));
+    assert!(matches(b"^(?-i:a)b$", b"i", b"aB"));
+    assert!(!matches(b"^(?-i:a)b$", b"i", b"AB"));
+    assert!(matches(b"^(?s:.)$", b"", b"\n"));
+    assert!(!matches(b"^(?-s:.)$", b"s", b"\n"));
+    assert!(matches(b"(?i:\\p{Lu})", b"u", b"z"));
+    assert!(!matches(b"(?-i:\\p{Lu})", b"ui", b"z"));
+    assert!(problem(b"(?ii:a)", b"") == Some(Problem::InvalidModifiers));
+    assert!(problem(b"(?i-i:a)", b"") == Some(Problem::InvalidModifiers));
+    assert!(problem(b"(?-:a)", b"") == Some(Problem::InvalidModifiers));
+    assert!(problem(b"(?x:a)", b"") == Some(Problem::InvalidGroup));
+    assert!(problem(b"(?i)", b"") == Some(Problem::InvalidGroup));
+}
+
+#[test]
+#[partial]
+fn character_escapes() {
+    assert!(matches(b"^\\x41\\u0042\\cJ\\t\\0$", b"", b"AB\n\t\x00"));
+    assert!(matches(b"^\\101$", b"", b"A"));
+    assert!(matches(b"^\\x4$", b"", b"x4"));
+    assert!(matches(b"^\\u004$", b"", b"u004"));
+    assert!(matches(b"^\\u{3}$", b"", b"uuu"));
+    assert!(matches(b"^\\c$", b"", b"\\c"));
+    assert!(matches(b"^[\\c_]$", b"", b"\x1f"));
+    assert!(matches(b"^\\/\\.$", b"u", b"/."));
+    assert!(matches(b"^\\a\\-$", b"", b"a-"));
+    assert!(problem(b"\\a", b"u") == Some(Problem::InvalidEscape));
+    assert!(problem(b"\\x4", b"u") == Some(Problem::InvalidEscape));
+    assert!(problem(b"\\u{110000}", b"u") == Some(Problem::InvalidUnicodeEscape));
+    assert!(problem(b"\\00", b"u") == Some(Problem::InvalidEscape));
+    assert!(problem(b"a\\", b"") == Some(Problem::InvalidEscape));
+}
+
+#[test]
+#[partial]
+fn unicode_mode_reads_code_points() {
+    let pair: [u16; 2] = [0xd83d, 0xde00];
+    assert!(same(&search_units(&units(b"^.$"), b"u", &pair).unwrap(), &[(0, 2)]));
+    assert!(search_units(&units(b"^.$"), b"", &pair).is_none());
+    assert!(same(&search_units(&units(b"^\\u{1F600}$"), b"u", &pair).unwrap(), &[(0, 2)]));
+    assert!(same(&search_units(&units(b"^\\uD83D\\uDE00$"), b"u", &pair).unwrap(), &[(0, 2)]));
+    // A lone surrogate escape does not match half of a pair in Unicode mode.
+    assert!(search_units(&units(b"\\udf06"), b"u", &[0xd834, 0xdf06]).is_none());
+    assert!(search_units(&units(b"\\udf06"), b"", &[0xd834, 0xdf06]).is_some());
+    // An index inside a pair stands for the pair.
+    assert!(same(&found_there(&units(b"(.)"), b"u", &pair, 1).unwrap(), &[(0, 2), (0, 2)]));
+    // A pair in the pattern is one character, so a quantifier repeats both halves.
+    let pattern: [u16; 3] = [0xd83d, 0xde00, 0x2b];
+    let input: [u16; 4] = [0xd83d, 0xde00, 0xd83d, 0xde00];
+    assert!(same(&search_units(&pattern, b"u", &input).unwrap(), &[(0, 4)]));
+    assert!(same(&search_units(&pattern, b"", &input).unwrap(), &[(0, 2)]));
+}
+
+#[test]
+#[partial]
+fn dot_and_line_terminators() {
+    assert!(!matches(b"^.$", b"", b"\n"));
+    assert!(!matches(b"^.$", b"", b"\r"));
+    assert!(!matches_units(&units(b"^.$"), b"", &[0x2028]));
+    assert!(matches(b"^.$", b"s", b"\n"));
+    assert!(matches_units(&units(b"^.$"), b"", &[0x85]));
+}
+
+#[test]
+#[partial]
+fn class_escapes() {
+    assert!(same(&search(b"\\d+", b"", b"ab123c").unwrap(), &[(2, 5)]));
+    assert!(same(&search(b"\\D+", b"", b"12ab3").unwrap(), &[(2, 4)]));
+    assert!(same(&search(b"\\s+", b"", b"a \t\nb").unwrap(), &[(1, 4)]));
+    assert!(matches_units(&units(b"^\\s$"), b"", &[0xfeff]));
+    assert!(matches_units(&units(b"^\\s$"), b"", &[0x3000]));
+    assert!(!matches_units(&units(b"^\\s$"), b"", &[0x180e]));
+    assert!(same(&search(b"\\w+", b"", b"--a_1--").unwrap(), &[(2, 5)]));
+    assert!(same(&search(b"\\W+", b"", b"ab-+c").unwrap(), &[(2, 4)]));
+}
+
+#[test]
+#[partial]
+fn character_classes() {
+    assert!(same(&search(b"[a-c]+", b"", b"xxabcax").unwrap(), &[(2, 6)]));
+    assert!(same(&search(b"[^a-c]+", b"", b"abxyc").unwrap(), &[(2, 4)]));
+    assert!(matches(b"^[\\b]$", b"", b"\x08"));
+    assert!(matches(b"^[a-]+$", b"", b"a-a"));
+    assert!(matches(b"^[-a]$", b"", b"-"));
+    assert!(matches(b"^[]$", b"", b"") == false);
+    assert!(matches(b"^[^]$", b"", b"\n"));
+    // B.1.2: a range with a class escape is the union with `-`.
+    assert!(matches(b"^[\\w-#]$", b"", b"-"));
+    assert!(matches(b"^[\\w-#]$", b"", b"#"));
+    assert!(!matches(b"^[\\w-#]$", b"", b"$"));
+    assert!(problem(b"[\\w-#]", b"u") == Some(Problem::ClassRangeWithClass));
+    assert!(problem(b"[z-a]", b"") == Some(Problem::ClassRangeOutOfOrder));
+    assert!(problem(b"[a", b"") == Some(Problem::UnterminatedClass));
+    // Case is significant at the ends of a range: [E-F] with ignoreCase is E, F, e and f.
+    assert!(matches(b"^[E-F]$", b"i", b"e"));
+    assert!(!matches(b"^[E-F]$", b"i", b"g"));
+    assert!(matches(b"^[\\u{1F600}-\\u{1F64F}]$", b"u", b"") == false);
+    assert!(matches_units(&units(b"^[\\u{1F600}-\\u{1F64F}]$"), b"u", &[0xd83d, 0xde03]));
+}
+
+#[test]
+#[partial]
+fn ignore_case_by_mode() {
+    // Outside Unicode mode, Canonicalize is toUppercase and never takes a non-ASCII unit to ASCII.
+    assert!(!matches_units(&units(b"\\u212a"), b"i", &[0x6b]));
+    assert!(matches_units(&units(b"\\u212a"), b"iu", &[0x6b]));
+    assert!(!matches_units(&units(b"\\u017f"), b"i", &[0x73]));
+    assert!(matches_units(&units(b"\\u017f"), b"iu", &[0x53]));
+    // U+1E9E folds to U+00DF in Unicode mode; outside it, U+00DF uppercases to "SS" and stays itself.
+    assert!(matches_units(&units(b"\\u1e9e"), b"iu", &[0xdf]));
+    assert!(!matches_units(&units(b"\\u1e9e"), b"i", &[0xdf]));
+    assert!(matches_units(&units(b"\\u00e9"), b"i", &[0xc9]));
+    assert!(matches(b"[a-z]+", b"i", b"ABC"));
+    assert!(matches_units(&units(b"\\u03c3"), b"i", &[0x3c2]));
+}
+
+#[test]
+#[partial]
+fn property_escapes() {
+    assert!(matches_units(&units(b"^\\p{Lu}$"), b"u", &[0x391]));
+    assert!(!matches_units(&units(b"^\\p{Lu}$"), b"u", &[0x3b1]));
+    assert!(matches_units(&units(b"^\\p{General_Category=Lowercase_Letter}$"), b"u", &[0x3b1]));
+    assert!(matches_units(&units(b"^\\p{Script=Greek}$"), b"u", &[0x3b1]));
+    assert!(!matches_units(&units(b"^\\p{sc=Grek}$"), b"u", &[0x61]));
+    // U+30FC is Common in Script and Hiragana and Katakana in Script_Extensions.
+    assert!(matches_units(&units(b"^\\p{scx=Hira}$"), b"u", &[0x30fc]));
+    assert!(!matches_units(&units(b"^\\p{sc=Hira}$"), b"u", &[0x30fc]));
+    assert!(matches_units(&units(b"^\\P{L}$"), b"u", &[0x31]));
+    assert!(matches_units(&units(b"^\\p{ASCII_Hex_Digit}+$"), b"u", &units(b"09afAF")));
+    assert!(matches_units(&units(b"^\\p{Any}$"), b"u", &[0xdbff, 0xdfff]));
+    assert!(matches_units(&units(b"^\\p{Emoji_Presentation}$"), b"u", &[0xd83d, 0xde00]));
+    // Unicode 17.0.0 assigned U+10940 (Sidetic), which earlier tables lack.
+    assert!(matches_units(&units(b"^\\p{Assigned}$"), b"u", &[0xd802, 0xdd40]));
+    assert!(problem(b"\\p{lu}", b"u") == Some(Problem::InvalidPropertyName));
+    assert!(problem(b"\\p{Script_Extensions}", b"u") == Some(Problem::InvalidPropertyName));
+    assert!(problem(b"\\p{RGI_Emoji}", b"u") == Some(Problem::PropertyOfStrings));
+    assert!(problem(b"\\p{Lu", b"u") == Some(Problem::InvalidPropertyName));
+    // Outside Unicode mode `\p` is the letter.
+    assert!(matches(b"^\\p{Lu}$", b"", b"p{Lu}"));
+}
+
+#[test]
+#[partial]
+fn set_notation() {
+    assert!(matches(b"^[\\p{ASCII}--[a-z]]+$", b"v", b"ABC1"));
+    assert!(!matches(b"^[\\p{ASCII}--[a-z]]$", b"v", b"q"));
+    assert!(matches(b"^[\\w&&\\d]+$", b"v", b"123"));
+    assert!(!matches(b"^[\\w&&\\d]$", b"v", b"a"));
+    assert!(matches(b"^[[a-z]--[aeiou]]+$", b"v", b"bcd"));
+    assert!(!matches(b"^[[a-z]--[aeiou]]$", b"v", b"e"));
+    assert!(matches(b"^[^\\d]$", b"v", b"x"));
+    assert!(matches(b"^[\\-]$", b"v", b"-"));
+    assert!(problem(b"[a-z&&b]", b"v") == Some(Problem::InvalidClassSetOperation));
+    assert!(problem(b"[a&&b--c]", b"v") == Some(Problem::InvalidClassSetOperation));
+    assert!(problem(b"[a&&&b]", b"v") == Some(Problem::InvalidClassSetOperation));
+    assert!(problem(b"[(]", b"v") == Some(Problem::InvalidClassSetCharacter));
+    assert!(problem(b"[a!!b]", b"v") == Some(Problem::InvalidClassSetCharacter));
+    assert!(problem(b"[a-]", b"v") == Some(Problem::InvalidClassSetCharacter));
+}
+
+#[test]
+#[partial]
+fn class_strings() {
+    // Strings are tried longest first, then single characters, then the empty string.
+    assert!(same(&search(b"[\\q{a|ab|abc}]", b"v", b"abcd").unwrap(), &[(0, 3)]));
+    assert!(same(&search(b"[\\q{a|ab|abc}]d", b"v", b"abd").unwrap(), &[(0, 3)]));
+    assert!(same(&search(b"^[\\q{|x}]y", b"v", b"y").unwrap(), &[(0, 1)]));
+    assert!(matches(b"^[[0-9]--\\q{0|2|4}]+$", b"v", b"13"));
+    assert!(!matches(b"^[[0-9]--\\q{0|2|4}]$", b"v", b"2"));
+    assert!(matches(b"^[\\q{abc}&&\\q{abc|d}]$", b"v", b"abc"));
+    assert!(same(&search(b"(?<=[\\q{ab}])c", b"v", b"abc").unwrap(), &[(2, 3)]));
+    assert!(matches(b"^[\\q{AbC}]$", b"vi", b"aBc"));
+    assert!(problem(b"[^\\q{ab}]", b"v") == Some(Problem::NegatedStrings));
+    assert!(problem(b"[^\\q{a}]", b"v").is_none());
+    assert!(problem(b"\\P{RGI_Emoji}", b"v") == Some(Problem::NegatedStrings));
+}
+
+#[test]
+#[partial]
+fn properties_of_strings() {
+    let keycap: [u16; 3] = [0x23, 0xfe0f, 0x20e3];
+    let flag: [u16; 4] = [0xd83c, 0xdde7, 0xd83c, 0xddea];
+    assert!(same(&search_units(&units(b"^\\p{RGI_Emoji}$"), b"v", &keycap).unwrap(), &[(0, 3)]));
+    assert!(same(&search_units(&units(b"^\\p{Emoji_Keycap_Sequence}$"), b"v", &keycap).unwrap(), &[(0, 3)]));
+    assert!(same(&search_units(&units(b"^\\p{RGI_Emoji_Flag_Sequence}$"), b"v", &flag).unwrap(), &[(0, 4)]));
+    assert!(!matches_units(&units(b"^\\p{RGI_Emoji_Flag_Sequence}$"), b"v", &[0xd83c, 0xdde7]));
+    assert!(matches_units(&units(b"^\\p{Basic_Emoji}$"), b"v", &[0x231a]));
+    assert!(matches_units(&units(b"^[\\p{RGI_Emoji}--\\q{#\\uFE0F\\u20E3}]$"), b"v", &[0x2a, 0xfe0f, 0x20e3]));
+    assert!(!matches_units(&units(b"^[\\p{RGI_Emoji}--\\q{#\\uFE0F\\u20E3}]$"), b"v", &keycap));
+}
+
+#[test]
+#[partial]
+fn v_mode_ignore_case() {
+    // AllCharacters with both `v` and ignoreCase holds only what simple case folding keeps.
+    assert!(!matches(b"^[^a]$", b"vi", b"A"));
+    assert!(matches(b"^[^a]$", b"ui", b"A") == false);
+    assert!(matches(b"^\\P{Lowercase_Letter}$", b"vi", b"1"));
+    // A category on its own is not folded, so its complement has the small letters, which are what any letter is taken as.
+    assert!(matches(b"^[^\\p{Lu}]$", b"vi", b"K") && matches(b"^[^\\p{Lu}]$", b"vi", b"k"));
+    assert!(!matches(b"^[^\\p{gc=Lu}]$", b"vi", b"K") && !matches(b"^[^\\p{Upper}]$", b"vi", b"k"));
+    assert!(matches(b"^[\\w--\\d]$", b"vi", b"K"));
+    assert!(matches_units(&units(b"^[\\w--\\d]$"), b"vi", &[0x212a]));
+}
+
+#[test]
+#[partial]
+fn annex_b_syntax() {
+    assert!(matches(b"^a{$", b"", b"a{"));
+    assert!(matches(b"^a{1,x}$", b"", b"a{1,x}"));
+    assert!(matches(b"^]}$", b"", b"]}"));
+    assert!(matches(b"^(?=a)*a$", b"", b"a"));
+    assert!(problem(b"{1}", b"") == Some(Problem::NothingToRepeat));
+    assert!(problem(b"a{", b"u") == Some(Problem::LoneSyntaxCharacter));
+    assert!(problem(b"]", b"u") == Some(Problem::LoneSyntaxCharacter));
+    assert!(problem(b"(?=a)*", b"u") == Some(Problem::NothingToRepeat));
+    assert!(problem(b"(?<=a)*", b"") == Some(Problem::NothingToRepeat));
+    assert!(problem(b"^*", b"") == Some(Problem::NothingToRepeat));
+    assert!(problem(b"*", b"") == Some(Problem::NothingToRepeat));
+}
+
+#[test]
+#[partial]
+fn group_syntax_errors() {
+    assert!(problem(b"(a", b"") == Some(Problem::UnterminatedGroup));
+    assert!(problem(b"a)", b"") == Some(Problem::UnmatchedParenthesis));
+    assert!(problem(b"(?<1a>x)", b"") == Some(Problem::InvalidGroupName));
+    assert!(problem(b"(?<a>x)\\k<b>", b"") == Some(Problem::UndefinedGroupName));
+    assert!(problem(b"\\k<a>", b"u") == Some(Problem::UndefinedGroupName));
+    assert!(problem(b"(?<a>x)\\k", b"") == Some(Problem::InvalidGroupName));
+    assert!(error("(a)(b", "").unwrap().at() == 3);
+}
+
+
+/// The captures of a match at `start` and nowhere else.
+#[partial]
+fn found_there(pattern: &[u16], flags: &[u8], input: &[u16], start: usize) -> Option<Captures> {
+    let mut steps: u64 = 10_000_000;
+    compiled(pattern, flags).match_at(input, start, &mut steps, MEMORY).unwrap()
+}
+
+#[partial]
+fn regex(pattern: &str, flags: &str) -> Regex {
+    Regex::new(pattern, flags).ok().unwrap()
+}
+
+#[test]
+#[partial]
+fn flags() {
+    assert!(error("a", "imsu").is_none() && error("a", "vsmi").is_none());
+    assert!(error("a", "ii").unwrap() == PatternError::new(1, Problem::DuplicateFlag));
+    assert!(error("a", "ix").unwrap() == PatternError::new(1, Problem::UnknownFlag));
+    assert!(error("a", "uiv").unwrap() == PatternError::new(2, Problem::UnicodeAndSets));
+    for flag in ["d", "g", "y"] {
+        assert!(error("a", flag).unwrap() == PatternError::new(0, Problem::FlagOfObjects));
+    }
+}
+
+#[test]
+#[partial]
+fn named_groups() {
+    assert!(same(&search(b"(?<year>\\d{4})-(?<month>\\d{2})", b"", b"on 2024-05").unwrap(), &[(3, 10), (3, 7), (8, 10)]));
+    assert!(same(&search(b"(?<a>.)\\k<a>", b"", b"xyy").unwrap(), &[(1, 3), (1, 2)]));
+    assert!(same(&search(b"\\k<a>(?<a>b)", b"", b"b").unwrap(), &[(0, 1), (0, 1)]));
+    let b_first = regex("(?<b>x)(.)(?<a>y)", "");
+    assert!(b_first.group_count() == 3);
+    assert!(b_first.group_names() == [None, Some("b"), None, Some("a")]);
+    let found = b_first.find("-xzy").unwrap().unwrap();
+    assert!(found.name("a") == Some("y") && found.name("b") == Some("x") && found.name("c") == None);
+    // An escaped name is the same name.
+    assert!(matches(b"(?<\\u0061b>x)\\k<ab>", b"", b"xx"));
+    assert!(regex("(?<\\uD835\\uDC9C>.)", "").group_names() == [None, Some("\u{1d49c}")]);
+    // Letters of any script may be in a name, and digits only after the first.
+    assert!(regex("(?<ü1\u{e33}$>.)", "").find("a").unwrap().unwrap().name("ü1\u{e33}$") == Some("a"));
+    assert!(problem(b"(?<1a>.)", b"") == Some(Problem::InvalidGroupName));
+    assert!(error("(?<\u{300}>.)", "").unwrap().problem() == Problem::InvalidGroupName);
+    // Without a group name, `\k` is the letter itself (B.1.2).
+    assert!(matches(b"\\k<a>", b"", b"k<a>"));
+}
+
+#[test]
+#[partial]
+fn duplicate_names_in_alternatives() {
+    let either = regex("(?<a>x)|(?<a>y)", "");
+    assert!(either.group_names() == [None, Some("a"), Some("a")]);
+    assert!(either.find("y").unwrap().unwrap().name("a") == Some("y"));
+    assert!(either.replace("xy", "<$<a>>").unwrap() == "<x>y");
+    assert!(matches(b"^(?:(?<a>x)|(?<a>y))\\k<a>$", b"", b"xx"));
+    assert!(matches(b"^(?:(?<a>x)|(?<a>y))\\k<a>$", b"", b"yy"));
+    assert!(!matches(b"^(?:(?<a>x)|(?<a>y))\\k<a>$", b"", b"xy"));
+    assert!(problem(b"(?<a>x)(?<a>y)", b"") == Some(Problem::DuplicateGroupName));
+    assert!(problem(b"(?<a>x)|(?:(?<a>y)|(?<a>z))", b"").is_none());
+    assert!(problem(b"(?:(?<a>x)|y)(?<a>z)", b"") == Some(Problem::DuplicateGroupName));
+    assert!(problem(b"(?<a>(?<a>x))", b"") == Some(Problem::DuplicateGroupName));
+    assert!(problem(b"(?:(?:(?<a>x))|(?:y|(?<a>z)))(?:(?<b>.)|.)", b"").is_none());
+    // The first such group is the one that is reported, also before what is wrong after it.
+    assert!(error("(?<b>.)(?<a>.)(?<a>.)(?<b>.)(", "").unwrap() == PatternError::new(14, Problem::DuplicateGroupName));
+}
+
+#[test]
+#[partial]
+fn a_str_has_code_points() {
+    // Also without `u`, unlike UTF-16.
+    let smile = "\u{1f600}";
+    assert!(regex("^.$", "").is_match(smile).unwrap());
+    assert!(regex("^[^a]$", "").is_match(smile).unwrap());
+    assert!(regex("^[\u{1f600}-\u{1f64f}]$", "").is_match(smile).unwrap());
+    assert!(regex("^\u{1f600}{2}$", "").is_match("\u{1f600}\u{1f600}").unwrap());
+    assert!(regex("(?<=^.)b", "").is_match("\u{1f600}b").unwrap());
+    let after = regex("é(.)", "");
+    let found = after.find("aé\u{1f600}!").unwrap().unwrap();
+    assert!(found.start() == 1 && found.end() == 7 && found.group(1) == Some(smile) && found.group_range(1) == Some((3, 7)));
+    // Bytes of two, three and four.
+    for text in ["\u{7f}", "\u{80}", "\u{7ff}", "\u{800}", "\u{ffff}", "\u{10000}", "\u{10ffff}"] {
+        let same = regex(&["^[", text, "-", text, "]$"].concat(), "");
+        assert!(same.is_match(text).unwrap());
+        assert!(regex(&["(?<=", text, ")$"].concat(), "").is_match(text).unwrap());
+        assert!(!regex(&["[^", text, "]"].concat(), "").is_match(text).unwrap());
+    }
+    assert!(regex("ÉΣ", "i").is_match("éς").unwrap());
+}
+
+#[test]
+#[partial]
+fn escaped_surrogates_in_a_str() {
+    let smile = "\u{1f600}";
+    // Two escapes that make a pair are one character, with `u` and without, also in a class.
+    for flags in ["", "u", "v"] {
+        assert!(regex("^\\uD83D\\uDE00$", flags).is_match(smile).unwrap());
+        assert!(regex("^[\\uD83D\\uDE00]$", flags).is_match(smile).unwrap());
+        assert!(regex("^[\\uD83D\\uDE00-\\uD83D\\uDE4F]$", flags).is_match(smile).unwrap());
+        // One alone matches nothing.
+        assert!(!regex("\\uD83D", flags).is_match(smile).unwrap());
+        assert!(!regex("\\uDE00", flags).is_match(smile).unwrap());
+        assert!(!regex("[\\uD800-\\uDFFF]", flags).is_match(smile).unwrap());
+    }
+    // As in JavaScript, both halves of UTF-16 are characters without `u`.
+    assert!(matches_units(&units(b"\\uD83D"), b"", &[0xd83d, 0xde00]));
+    assert!(matches_units(&units(b"^[\\uD83D\\uDE00]{2}$"), b"", &[0xd83d, 0xde00]));
+}
+
+#[test]
+#[partial]
+fn places_of_problems() {
+    // Bytes of a `&str`, and code units of UTF-16.
+    let error = Regex::new("é\u{1f600}(", "").err().unwrap();
+    assert!(error.at() == 6 && error.problem() == Problem::UnterminatedGroup);
+    let error = utf16::Regex::new(&[0xe9, 0xd83d, 0xde00, 0x28], "").err().unwrap();
+    assert!(error.at() == 3);
+    assert!(error.to_string() == "a group without its ), at 3 of the pattern");
+    assert!(self::error("a", "mm").unwrap().to_string() == "a flag given twice, at 1 of the flags");
+    assert!(self::error("aaaaaaaaaaaaaaaaaaaa)", "").unwrap().to_string() == "a ) that closes no group, at 20 of the pattern");
+    assert!(self::error("*", "").unwrap().to_string() == "a quantifier with nothing to repeat, at 0 of the pattern");
+    assert!(SearchError::TooManySteps.to_string() == "the search takes too many steps");
+}
+
+#[test]
+#[partial]
+fn finds_from_a_place() {
+    let word = regex("\\b\\w+", "");
+    let found = word.find_at("ab cd", 1).unwrap().unwrap();
+    // `b` does not start a word, since what is before the place counts.
+    assert!(found.start() == 3 && found.as_str() == "cd");
+    assert!(regex("^b", "").find_at("ab", 1).unwrap().is_none());
+    assert!(regex("$", "").find_at("ab", 2).unwrap().unwrap().start() == 2);
+    assert!(word.find_at("ab", 3).err() == Some(SearchError::InvalidStart));
+    assert!(word.find_at("é", 1).err() == Some(SearchError::InvalidStart));
+    let mut steps: u64 = 100;
+    assert!(compiled(&units(b"a"), b"").find_at(&units(b"a"), 2, &mut steps, MEMORY) == Err(SearchError::InvalidStart));
+    assert!(found_there(&units(b"b"), b"", &units(b"ab"), 0).is_none());
+    assert!(same(&found_there(&units(b"b"), b"", &units(b"ab"), 1).unwrap(), &[(1, 2)]));
+}
+
+#[partial]
+fn starts(pattern: &str, flags: &str, text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for found in regex(pattern, flags).matches(text) {
+        let found = found.unwrap();
+        out.push((found.start(), found.end()));
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn every_match() {
+    assert!(starts("a+", "", "aabca") == [(0, 2), (4, 5)]);
+    assert!(starts("a*", "", "baac") == [(0, 0), (1, 3), (3, 3), (4, 4)]);
+    assert!(starts("", "", "é\u{1f600}") == [(0, 0), (2, 2), (6, 6)]);
+    assert!(starts("", "", "") == [(0, 0)]);
+    assert!(starts("^", "m", "a\nb") == [(0, 0), (2, 2)]);
+    assert!(starts("(?<=(a)|b)", "", "ab") == [(1, 1), (2, 2)]);
+    assert!(starts("x", "", "ab") == []);
+    // The groups of one match are not those of the one before.
+    let mut groups = Vec::new();
+    for found in regex("(a)|(b)", "").matches("ab") {
+        let found = found.unwrap();
+        groups.push((found.group(1).is_some(), found.group(2).is_some()));
+    }
+    assert!(groups == [(true, false), (false, true)]);
+}
+
+#[test]
+#[partial]
+fn replaces() {
+    let date = regex("(?<y>\\d{4})-(?<m>\\d\\d)", "");
+    assert!(date.replace_all("on 2024-05, 2025-06.", "$2/$1").unwrap() == "on 05/2024, 06/2025.");
+    assert!(date.replace("on 2024-05, 2025-06.", "$<m>/$<y>").unwrap() == "on 05/2024, 2025-06.");
+    assert!(date.replace_all("2024-05", "[$&][$$][$0][$3][$01][$22][$<no>][$x][$").unwrap() == "[2024-05][$][$0][$3][2024][052][][$x][$");
+    assert!(date.replace_all("2024-05", "$<y$<m>").unwrap() == "");
+    assert!(date.replace_all("2024-05", "$<y").unwrap() == "$<y");
+    assert!(date.replace_all("2024-05", "$<é").unwrap() == "$<é");
+    assert!(regex("b", "").replace_all("abc", "[$`$'$&]").unwrap() == "a[acb]c");
+    assert!(regex("b", "").replace_all("abc", "$<b>$$1").unwrap() == "a$<b>$1c");
+    assert!(regex("(a)|b", "").replace_all("ab", "<$1>").unwrap() == "<a><>");
+    assert!(regex("", "").replace_all("éa", "-").unwrap() == "-é-a-");
+    assert!(regex("x", "").replace_all("é", "-").unwrap() == "é");
+    assert!(regex("(.)(.)(.)(.)(.)(.)(.)(.)(.)(.)", "").replace_all("abcdefghij", "$10$1$11$00").unwrap() == "jaa1$00");
+}
+
+#[test]
+#[partial]
+fn splits() {
+    assert!(regex(",\\s*", "").split("a, b,c,").unwrap() == ["a", "b", "c", ""]);
+    assert!(regex(",", "").split(",a").unwrap() == ["", "a"]);
+    assert!(regex("", "").split("aé\u{1f600}").unwrap() == ["a", "é", "\u{1f600}"]);
+    assert!(regex("b*", "").split("abbcb").unwrap() == ["a", "c", ""]);
+    assert!(regex("(,)", "").split("a,b").unwrap() == ["a", "b"]);
+    // An empty text is one empty part, whether the pattern matches it or not.
+    assert!(regex(",", "").split("").unwrap() == [""]);
+    assert!(regex("", "").split("").unwrap() == [""]);
+    assert!(regex("(?=b)", "").split("abab").unwrap() == ["a", "ba", "b"]);
+}
+
+#[test]
+#[partial]
+fn escapes() {
+    assert!(escape("") == "" && escape("ab1") == "\\x61b1" && escape("1") == "\\x31" && escape("_é") == "_é");
+    assert!(escape("(a.b)*/") == "\\(a\\.b\\)\\*\\/");
+    assert!(escape("-, \t\n\u{b}\u{c}\r") == "\\x2d\\x2c\\x20\\t\\n\\v\\f\\r");
+    assert!(escape("\u{a0}\u{2028}\u{feff}") == "\\xa0\\u2028\\ufeff");
+    let all = " !\"#$%&'()*+,-./0123456789:;<=>?@AZ[\\]^_`az{|}~\u{7f}\u{85}é\u{2029}\u{1f600}\n";
+    for flags in ["", "i", "u", "iu", "v", "iv", "ms"] {
+        let whole = regex(&["^", &escape(all), "$"].concat(), flags);
+        assert!(whole.is_match(all).unwrap());
+        // After what could take a letter or a digit as its own, and in a class.
+        for c in all.chars() {
+            let text = c.to_string();
+            assert!(regex(&["^(x)\\1", &escape(&text), "$"].concat(), flags).is_match(&["xx", text.as_str()].concat()).unwrap());
+            assert!(regex(&["^[", &escape(&text), "]$"].concat(), flags).is_match(&text).unwrap());
+            assert!(regex(&["^[^", &escape(&text), "]$"].concat(), flags).is_match("\u{3b1}").unwrap());
+            assert!(regex(&["^\\0", &escape(&text), "$"].concat(), flags).is_match(&["\0", text.as_str()].concat()).unwrap());
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn a_search_stops_at_its_steps() {
+    let slow = regex("^(a+)+$", "");
+    let text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
+    assert!(slow.is_match(text) == Err(SearchError::TooManySteps));
+    let slow = slow.with_limits(Limits::new().steps(1_000));
+    assert!(slow.is_match(text) == Err(SearchError::TooManySteps));
+    assert!(slow.replace_all(text, "") == Err(SearchError::TooManySteps));
+    assert!(slow.split(text) == Err(SearchError::TooManySteps));
+    let mut found = slow.matches(text);
+    assert!(match found.next() { Some(Err(SearchError::TooManySteps)) => true, _ => false });
+    assert!(found.next().is_none());
+    // The steps are for all matches together.
+    let each = regex("a", "").with_limits(Limits::new().steps(100));
+    assert!(each.is_match("a").unwrap() && each.split(text) == Err(SearchError::TooManySteps));
+    // The caller's own counter.
+    let mut steps: u64 = 100_000;
+    assert!(compiled(&units(b"^(a+)+$"), b"").find_at(&units(text.as_bytes()), 0, &mut steps, MEMORY) == Err(SearchError::TooManySteps));
+    assert!(steps == 0);
+    let mut steps: u64 = 100;
+    assert!(compiled(&units(b"abc"), b"").match_at(&units(b"abc"), 0, &mut steps, MEMORY).unwrap().is_some());
+    assert!(steps < 100 && steps > 90);
+}
+
+#[partial]
+fn steps_of(pattern: &str, flags: &str, text: &str) -> u64 {
+    let mut p: Vec<u16> = Vec::new();
+    p.extend(pattern.encode_utf16());
+    let mut t: Vec<u16> = Vec::new();
+    t.extend(text.encode_utf16());
+    let mut steps: u64 = 1_000_000_000;
+    let _ = compiled(&p, flags.as_bytes()).find_at(&t, 0, &mut steps, MEMORY);
+    1_000_000_000 - steps
+}
+
+#[test]
+#[partial]
+fn long_work_costs_more_steps() {
+    let text = "a".repeat(16_000);
+    // A back reference to a long group.
+    assert!(steps_of("^(a*)b\\1|^(a{8000})\\2", "", &text).saturating_sub(steps_of("^(a*)b|^(a{8000})", "", &text)) > 499);
+    // Many strings that begin with the same character.
+    let mut strings = String::from("[\\q{");
+    for _ in 0..10 {
+        for c in "abcdefghijklmnopqrstuvwxyz".chars() {
+            strings.push('x');
+            strings.push(c);
+            strings.push(c);
+            strings.push('|');
+        }
+    }
+    strings.push_str("xyyyy}]");
+    assert!(steps_of(&strings, "v", "x!") > 26);
+    assert!(steps_of(&strings, "v", "!x") > 26 && steps_of(&strings, "v", "!!") < 26);
+    // Groups that are cleared, and those that a search begins with.
+    let groups = "()".repeat(1_000);
+    assert!(steps_of(&["(?:a", &groups, "b|a)*"].concat(), "", "aaaa") > 5_000);
+    assert!(steps_of(&["a|", &groups].concat(), "", "a") > 1_000);
+}
+
+#[test]
+#[partial]
+fn a_search_stops_at_its_memory() {
+    let greedy = regex("(?:){1000000000}", "").with_limits(Limits::new().steps(100_000_000).memory(1_000_000));
+    assert!(greedy.is_match("a") == Err(SearchError::TooMuchMemory));
+    let mut steps: u64 = 100_000_000;
+    let result = compiled(&units(b"(?:){1000000000}"), b"").match_at(&units(b"a"), 0, &mut steps, 1_000_000);
+    assert!(result == Err(SearchError::TooMuchMemory) && steps > 0);
+}
+
+#[test]
+#[partial]
+fn a_replacement_stops_at_its_memory() {
+    // Each letter is replaced by all before it: half a million bytes for a thousand.
+    let text = "a".repeat(1_000);
+    let letter = regex("a", "");
+    assert!(letter.replace_all(&text, "$`").unwrap().len() == 499_500);
+    let letter = letter.with_limits(Limits::new().memory(400_000));
+    assert!(letter.replace_all(&text, "$`") == Err(SearchError::TooMuchMemory));
+    assert!(letter.replace_all(&text, "$'") == Err(SearchError::TooMuchMemory));
+    assert!(letter.replace_all(&text, &"b".repeat(401)) == Err(SearchError::TooMuchMemory));
+    assert!(letter.replace_all(&text, "b").unwrap() == "b".repeat(1_000));
+    // Parts that are empty take steps.
+    let empty = regex("()a", "").with_limits(Limits::new().steps(200_000));
+    assert!(empty.replace_all(&text, &"$1".repeat(1_000)) == Err(SearchError::TooManySteps));
+}
+
+#[test]
+#[partial]
+fn nesting_has_a_limit() {
+    assert!(MAX_NESTING == 1_000);
+    for (open, close, flags) in [("(", ")", ""), ("(?:", ")", ""), ("(?=", ")", "u"), ("[", "]", "v")] {
+        let deep = |count: usize| [open.repeat(count).as_str(), "a", &close.repeat(count)].concat();
+        assert!(regex(&deep(MAX_NESTING), flags).is_match("a").unwrap());
+        assert!(error(&deep(1_001), flags).unwrap() == PatternError::new(open.repeat(MAX_NESTING).len(), Problem::TooDeep));
+    }
+}
+
+#[test]
+#[partial]
+fn programs_have_a_limit() {
+    assert!(MAX_PROGRAM == 1_000_000);
+    assert!(error(&"a".repeat(999_998), "").is_none());
+    assert!(error(&"a".repeat(1_000_001), "").unwrap().problem() == Problem::TooLarge);
+    // Each class holds all letters again.
+    assert!(error(&"[\\p{L}a]".repeat(10_000), "u").unwrap().problem() == Problem::TooLarge);
+    // An escape on its own is kept once.
+    assert!(error(&"\\p{RGI_Emoji}\\p{L}".repeat(10_000), "iv").is_none());
+}
+
+#[test]
+#[partial]
+fn unicode_is_17() {
+    assert!(UNICODE_VERSION == (17, 0, 0));
+    // The characters that ignore case like ASCII ones are those that `\w` has beside them.
+    let mut like: Vec<char> = Vec::new();
+    let word = regex("[0-9A-Za-z_]", "iu");
+    for c in '\u{80}'..='\u{10ffff}' {
+        if word.is_match(c.encode_utf8(&mut [0; 4])).unwrap() {
+            like.push(c);
+        }
+    }
+    assert!(like == ['\u{17f}', '\u{212a}']);
+}

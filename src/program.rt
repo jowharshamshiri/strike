@@ -1,0 +1,159 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The compiled pattern: a list of instructions that the matcher runs, the character sets and string lists that
+//! they test, and the groups and their names.
+//!
+//! Jumps are relative, so that a fragment compiled for one part of a pattern can be put anywhere: `ahead` counts
+//! instructions forward from the one that holds it, `back` counts them backward.
+//!
+//! | Instruction | What the matcher does |
+//! |---|---|
+//! | `Char` | reads one character, and goes on if its canonical value is `value` |
+//! | `Set` | reads one character, and goes on if its canonical value is in the set (not in it when inverted) |
+//! | `Strings` | tries those strings of a list that begin with the next character (or end with the one before, backward) in turn, longest first, as a choice; after the last, goes on to the next instruction |
+//! | `LineStart`, `LineEnd`, `WordBoundary` | the assertions `^`, `$`, `\b` and `\B` |
+//! | `Split` | a choice: goes on, and on failure resumes `ahead` |
+//! | `Jump` | goes on `ahead` |
+//! | `Open`, `Close` | the start and the end of capturing group `group` |
+//! | `Clear` | sets groups `first` to `first + count - 1` to undefined |
+//! | `RepeatStart`, `RepeatCheck`, `Mark`, `RepeatEnd` | a quantifier (RepeatMatcher, §22.2.2.3.1) on register `register` |
+//! | `LookStart`, `LookEnd` | a lookahead or lookbehind, which does not backtrack once it has matched |
+//! | `BackReference` | a back reference to the groups of `refs[list]` |
+//! | `Match` | the end of the pattern |
+
+/// How characters are compared (Canonicalize, §22.2.2.7.3): as they are, by the toUppercase rule outside Unicode
+/// mode, or by simple case folding in Unicode mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fold {
+    Exact,
+    Upper,
+    Simple,
+}
+
+/// The largest number of repetitions that a quantifier can ask for: `{n,}`, `*` and `+` have it as their maximum. A
+/// count of a larger number is this number too, which no match can tell apart, since each repetition takes a step
+/// and steps are a `u64`.
+pub(crate) const UNBOUNDED: u64 = u64::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Inst {
+    Char { value: u32, fold: Fold, backward: bool },
+    Set { set: usize, invert: bool, fold: Fold, backward: bool },
+    Strings { list: usize, fold: Fold, backward: bool, done: usize },
+    LineStart { multiline: bool },
+    LineEnd { multiline: bool },
+    /// `\b`, or `\B` when `negated`; `extra` adds the word characters that case folding brings in Unicode mode
+    /// (WordCharacters, §22.2.2.9.3).
+    WordBoundary { negated: bool, extra: bool },
+    Split { ahead: usize },
+    Jump { ahead: usize },
+    Open { group: usize, backward: bool },
+    Close { group: usize, backward: bool },
+    Clear { first: usize, count: usize },
+    RepeatStart { register: usize },
+    /// The head of a quantifier's loop: `exit` is how far ahead its end is.
+    RepeatCheck { register: usize, min: u64, max: u64, greedy: bool, exit: usize },
+    /// Records where an iteration starts.
+    Mark { register: usize },
+    /// The end of an iteration: `back` is how far back its `RepeatCheck` is.
+    RepeatEnd { register: usize, min: u64, back: usize },
+    /// `after` is how far ahead the instruction after the matching `LookEnd` is.
+    LookStart { negative: bool, after: usize },
+    LookEnd,
+    BackReference { list: usize, fold: Fold, backward: bool },
+    Match,
+}
+
+/// A range of character values, `first` to `last` inclusive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Range {
+    pub(crate) first: u32,
+    pub(crate) last: u32,
+}
+
+/// A set of character values: ranges in ascending order, apart and not adjacent.
+#[derive(Drop, Clone)]
+pub(crate) struct CharSet {
+    pub(crate) ranges: Vec<Range>,
+}
+
+/// The strings of a class of the `v` flag that are two characters long or more, by their first character (by their last, for a
+/// lookbehind), and those that share it longest first.
+#[derive(Drop)]
+pub(crate) struct StringList {
+    pub(crate) items: Vec<Vec<u32>>,
+}
+
+/// What a back reference names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reference {
+    Number(usize),
+    /// A name, by its index in `names`.
+    Name(usize),
+}
+
+/// A group name and the groups that carry it, in ascending order.
+#[derive(Drop)]
+pub(crate) struct Name {
+    pub(crate) name: String,
+    pub(crate) groups: Vec<usize>,
+}
+
+/// A compiled pattern.
+#[derive(Drop)]
+pub(crate) struct Program {
+    pub(crate) code: Vec<Inst>,
+    pub(crate) sets: Vec<CharSet>,
+    pub(crate) strings: Vec<StringList>,
+    pub(crate) refs: Vec<Reference>,
+    pub(crate) group_count: usize,
+    /// In the order of their text.
+    pub(crate) names: Vec<Name>,
+    /// How many quantifier registers `code` uses.
+    pub(crate) registers: usize,
+    /// Whether a surrogate pair of UTF-16 is one character: with the `u` or the `v` flag.
+    pub(crate) pairs: bool,
+}
+
+impl Program {
+    /// The index in `names` of `name`.
+    pub(crate) fn find_name(&self, name: &str) -> Option<usize> {
+        self.names.binary_search_by(|it| it.name.as_str().cmp(name)).ok()
+    }
+
+    /// The name of each group, with None for one without, and first for the whole match.
+    pub(crate) fn group_names(&self) -> Vec<Option<&str>> {
+        let mut out: Vec<Option<&str>> = Vec::new();
+        for _ in 0..self.group_count.saturating_add(1) {
+            out.push(None);
+        }
+        for entry in &self.names {
+            for &group in &entry.groups {
+                if let Some(slot) = out.get_mut(group) {
+                    *slot = Some(entry.name.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    /// About how many bytes it takes.
+    pub(crate) fn size(&self) -> usize {
+        const LIST: usize = 24;
+        let mut bytes = self.code.len().saturating_mul(40).saturating_add(self.refs.len().saturating_mul(16));
+        for set in &self.sets {
+            bytes = bytes.saturating_add(LIST).saturating_add(set.ranges.len().saturating_mul(8));
+        }
+        for list in &self.strings {
+            for string in &list.items {
+                bytes = bytes.saturating_add(LIST).saturating_add(string.len().saturating_mul(4));
+            }
+        }
+        for entry in &self.names {
+            bytes = bytes.saturating_add(2 * LIST).saturating_add(entry.name.len());
+            bytes = bytes.saturating_add(entry.groups.len().saturating_mul(8));
+        }
+        bytes
+    }
+}

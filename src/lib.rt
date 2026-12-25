@@ -1,0 +1,42 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Regular expressions as JavaScript has them: ECMA-262, 2026 edition, §22.2, with Annex B.1.2, at Unicode 17.0.0. A pattern is
+//! compiled, and texts are searched with it, for the first match or for all, with their groups by number and by name; matches can
+//! be replaced, and a text split at them.
+//!
+//! A search tries one way after the other, and some patterns have more ways than can ever be tried. So every search counts its
+//! steps, and one that reaches its limit says so.
+//!
+//! Every function ends, does not panic and stays in bounds, on any pattern and any text. That the answers are JavaScript's is
+//! tested and not proved.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod class;
+mod error;
+mod limits;
+mod matcher;
+mod program;
+mod read;
+mod regex;
+mod replace;
+mod sets;
+mod tables;
+mod tree;
+mod unicode;
+pub mod utf16;
+
+pub use error::{PatternError, PatternProblem, SearchError};
+pub use limits::Limits;
+pub use read::MAX_PROGRAM;
+pub use regex::{Match, Matches, Regex};
+pub use replace::escape;
+pub use tables::UNICODE_VERSION;
+
+/// The most groups, or classes, within each other.
+pub const MAX_NESTING: usize = 1_000;
+
+#[cfg(test)]
+mod tests;

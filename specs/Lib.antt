@@ -1,0 +1,10 @@
+-- Copyright 2026 The strike contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions may do beside giving their results, that an error is written as some text, and what is promised of a match.
+
+pub mod Allows
+pub mod Text
+pub mod Matches
+pub from Text use any_text
+pub from Matches use Gives_match, Lifted, Within, endless, left_of, matches_left

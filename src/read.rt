@@ -1,0 +1,647 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The parser's state, and the pieces of the pattern grammar (§22.2.1, B.1.2) that do not nest: reading characters, the scan that
+//! counts groups before parsing, escapes, group names and quantifiers.
+//!
+//! A pattern is a list of characters: code points if it comes from a `&str`, and code units if it comes from UTF-16.
+
+use crate::error::{PatternError, PatternProblem as Problem};
+use crate::program::{CharSet, Fold, Inst, Range, Reference, StringList, UNBOUNDED};
+use crate::sets::{compare, contains};
+use crate::tables;
+use crate::tree::{Kind, Node, Place};
+use crate::unicode::{MAX_CODE_POINT, canonicalize, decode_set};
+use std::cmp::Ordering;
+
+/// The most instructions, ranges of characters and characters of strings that a pattern may come to.
+pub const MAX_PROGRAM: usize = 1_000_000;
+
+/// What `peek` reads past the end of the pattern: no character has this value.
+pub(crate) const END: u32 = 0xffff_ffff;
+
+/// A group with a name, the alternative that it is in, by its index in `places`, and where its `(` is.
+#[derive(Drop)]
+pub(crate) struct NamedGroup {
+    pub(crate) name: String,
+    pub(crate) group: usize,
+    pub(crate) place: usize,
+    pub(crate) at: usize,
+}
+
+/// A `\k<name>` whose groups are known only when the whole pattern is read: `list` is its entry in `refs`.
+#[derive(Drop)]
+pub(crate) struct PendingRef {
+    pub(crate) name: String,
+    pub(crate) at: usize,
+    pub(crate) list: usize,
+}
+
+/// The flags that the parts of a pattern compile under: ignoreCase, multiline and dotAll, which modifiers change
+/// (§22.2.2.3, UpdateModifiers), and the direction, which is backward inside a lookbehind (§22.2.2.4).
+#[derive(Clone, Copy)]
+pub(crate) struct Mode {
+    pub(crate) ignore_case: bool,
+    pub(crate) multiline: bool,
+    pub(crate) dot_all: bool,
+    pub(crate) backward: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Parser {
+    /// Where the next character of the pattern starts.
+    pub(crate) at: usize,
+    /// Whether characters of the text are code points: with `unicode`, and always for a `&str`.
+    pub(crate) by_code_point: bool,
+    /// [UnicodeMode]: the `u` or the `v` flag.
+    pub(crate) unicode: bool,
+    /// [UnicodeSetsMode]: the `v` flag.
+    pub(crate) sets: bool,
+    /// [NamedCaptureGroups].
+    pub(crate) named: bool,
+    /// The capturing groups of the whole pattern (CountLeftCapturingParensWithin), from the scan.
+    pub(crate) total_groups: usize,
+    /// The capturing groups opened so far.
+    pub(crate) groups: usize,
+    pub(crate) registers: usize,
+    /// How much of `MAX_PROGRAM` is used.
+    pub(crate) size: usize,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) places: Vec<Place>,
+    pub(crate) named_groups: Vec<NamedGroup>,
+    pub(crate) pending: Vec<PendingRef>,
+    pub(crate) char_sets: Vec<CharSet>,
+    pub(crate) string_lists: Vec<StringList>,
+    pub(crate) refs: Vec<Reference>,
+    /// What the escapes that stand for sets have come to, by a number for each and the mode, so that each is made once.
+    pub(crate) escapes: Vec<(usize, Kind)>,
+    /// The characters beyond ASCII that start a name and that go on in one, once a name has asked for them.
+    pub(crate) name_starts: Vec<Range>,
+    pub(crate) name_parts: Vec<Range>,
+}
+
+/// Counts `more` instructions, ranges or characters, and fails at `at` if the pattern then has too many.
+pub(crate) fn grow(p: &mut Parser, more: usize, at: usize) -> Result<(), PatternError> {
+    p.size = p.size.saturating_add(more);
+    if p.size > MAX_PROGRAM {
+        return Err(PatternError::new(at, Problem::TooLarge));
+    }
+    Ok(())
+}
+
+pub(crate) fn fail<T>(at: usize, problem: Problem) -> Result<T, PatternError> {
+    Err(PatternError::new(at, problem))
+}
+
+/// Fails unless parsing has moved forward from `before` and stayed within the pattern. Every loop that parses items
+/// checks this after each one, which is how it ends: an item that read nothing would be a defect of the parser.
+pub(crate) fn progressed(p: &Parser, pattern: &[u32], before: usize) -> Result<(), PatternError>
+    ensures { (u : ⊤) → result ≡ Ok u → (before < p.now.at) × (p.now.at ≤ length pattern.now) }
+{
+    if p.at <= before || p.at > pattern.len() {
+        return Err(PatternError::new(before, Problem::Internal));
+    }
+    Ok(())
+}
+
+/// `at + k`, or `usize::MAX` where that is larger: no pattern is that long, so this only reads past the end.
+pub(crate) fn plus(at: usize, k: usize) -> usize
+    ensures low { at ≤ result }
+    ensures exact { k ≤ 18446744073709551615 - at → result ≡ at + k }
+{
+    if at <= usize::MAX - k { at + k } else { usize::MAX }
+}
+
+/// The code unit at `at`, or `END`.
+pub(crate) fn peek(pattern: &[u32], at: usize) -> u32 {
+    match pattern.get(at) {
+        Some(&unit) => unit,
+        None => END,
+    }
+}
+
+pub(crate) fn is_lead(unit: u32) -> bool {
+    unit >= 0xd800 && unit <= 0xdbff
+}
+
+pub(crate) fn is_trail(unit: u32) -> bool {
+    unit >= 0xdc00 && unit <= 0xdfff
+}
+
+/// The code point of a surrogate pair.
+pub(crate) fn pair(lead: u32, trail: u32) -> u32 {
+    if lead >= 0xd800 && lead <= 0xdbff && trail >= 0xdc00 && trail <= 0xdfff {
+        0x10000 + (lead - 0xd800) * 0x400 + (trail - 0xdc00)
+    } else {
+        lead
+    }
+}
+
+/// The character at `at` and how many code units it takes: a code point in Unicode mode, where a surrogate pair is
+/// one character, and otherwise a code unit. None at the end.
+pub(crate) fn char_at(pattern: &[u32], at: usize, unicode: bool) -> Option<(u32, usize)> {
+    let first = peek(pattern, at);
+    if first == END {
+        return None;
+    }
+    if unicode && is_lead(first) && at < usize::MAX {
+        let second = peek(pattern, at + 1);
+        if is_trail(second) {
+            return Some((pair(first, second), 2));
+        }
+    }
+    Some((first, 1))
+}
+
+/// Moves past `count` code units.
+pub(crate) fn skip(p: &mut Parser, count: usize) {
+    if count <= usize::MAX - p.at {
+        p.at += count;
+    }
+}
+
+/// Moves past the code unit `unit` if it is next, and says whether it was.
+pub(crate) fn eat(p: &mut Parser, pattern: &[u32], unit: u32) -> bool {
+    if peek(pattern, p.at) == unit {
+        skip(p, 1);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_digit(unit: u32) -> bool {
+    unit >= 0x30 && unit <= 0x39
+}
+
+pub(crate) fn hex_value(unit: u32) -> Option<u32>
+    ensures { (v : ℕ) → result ≡ Some v → v < 16 }
+{
+    if unit >= 0x30 && unit <= 0x39 {
+        return Some(unit - 0x30);
+    }
+    if unit >= 0x61 && unit <= 0x66 {
+        return Some(unit - 0x61 + 10);
+    }
+    if unit >= 0x41 && unit <= 0x46 {
+        return Some(unit - 0x41 + 10);
+    }
+    None
+}
+
+pub(crate) fn is_ascii_letter(unit: u32) -> bool {
+    (unit >= 0x41 && unit <= 0x5a) || (unit >= 0x61 && unit <= 0x7a)
+}
+
+/// SyntaxCharacter: one of `^ $ \ . * + ? ( ) [ ] { } |`.
+pub(crate) fn is_syntax_character(unit: u32) -> bool {
+    unit == 0x5e || unit == 0x24 || unit == 0x5c || unit == 0x2e || unit == 0x2a || unit == 0x2b || unit == 0x3f
+        || unit == 0x28 || unit == 0x29 || unit == 0x5b || unit == 0x5d || unit == 0x7b || unit == 0x7d
+        || unit == 0x7c
+}
+
+/// LineTerminator (§12.3).
+pub(crate) fn is_line_terminator(code: u32) -> bool {
+    code == 0x0a || code == 0x0d || code == 0x2028 || code == 0x2029
+}
+
+/// What the scan before parsing finds: the capturing groups, and whether a group has a name.
+#[derive(Clone, Copy)]
+pub(crate) struct Scan {
+    pub groups: usize,
+    pub named: bool,
+}
+
+/// Counts the left-capturing parentheses of a pattern and sees whether one has a group name: a `(` not followed by
+/// `?`, or followed by `?<` and not by `?<=` or `?<!`, outside character classes and escapes. In a pattern that
+/// parses, these are exactly its capturing groups. With `sets` (the `v` flag), classes nest.
+pub(crate) fn scan(pattern: &[u32], sets: bool) -> Scan {
+    let mut groups: usize = 0;
+    let mut named = false;
+    let mut class_depth: usize = 0;
+    let mut at = 0;
+    while at < pattern.len() {
+        let unit = pattern[at];
+        if unit == 0x5c {
+            at = plus(at, 1);
+        } else if class_depth > 0 {
+            if unit == 0x5d {
+                class_depth -= 1;
+            } else if unit == 0x5b && sets && class_depth < usize::MAX {
+                class_depth += 1;
+            }
+        } else if unit == 0x5b {
+            class_depth = 1;
+        } else if unit == 0x28 {
+            let next = peek(pattern, at + 1);
+            if next != 0x3f {
+                if groups < usize::MAX {
+                    groups += 1;
+                }
+            } else if at < usize::MAX - 3 && peek(pattern, at + 2) == 0x3c {
+                let after = peek(pattern, at + 3);
+                if after != 0x3d && after != 0x21 {
+                    if groups < usize::MAX {
+                        groups += 1;
+                    }
+                    named = true;
+                }
+            }
+        }
+        at = plus(at, 1);
+    }
+    Scan { groups, named }
+}
+
+/// How characters compare under `mode`.
+pub(crate) fn fold_of(p: &Parser, mode: Mode) -> Fold {
+    if !mode.ignore_case {
+        Fold::Exact
+    } else if p.unicode {
+        Fold::Simple
+    } else {
+        Fold::Upper
+    }
+}
+
+/// The instruction that matches the character `code` (CharacterSetMatcher of a one-character set).
+pub(crate) fn char_inst(p: &Parser, mode: Mode, code: u32) -> Inst {
+    let fold = fold_of(p, mode);
+    Inst::Char { value: canonicalize(code, fold), fold, backward: mode.backward }
+}
+
+/// Reads one or more decimal digits at `p.at`, as a number that stops growing at `UNBOUNDED`. None without a digit.
+pub(crate) fn decimal(p: &mut Parser, pattern: &[u32]) -> Option<u64> {
+    if !is_digit(peek(pattern, p.at)) {
+        return None;
+    }
+    let mut value: u64 = 0;
+    while p.at < pattern.len() {
+        let unit = peek(pattern, p.at);
+        if !(unit >= 0x30 && unit <= 0x39) {
+            break;
+        }
+        let digit = (unit - 0x30) as u64;
+        if value <= (UNBOUNDED - 9) / 10 {
+            value = value * 10 + digit;
+        } else {
+            value = UNBOUNDED;
+        }
+        p.at += 1;
+    }
+    Some(value)
+}
+
+/// How two runs of decimal digits of `pattern` compare as numbers.
+pub(crate) fn compare_digits(pattern: &[u32], a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> Ordering {
+    let mut a = a_start;
+    while a < a_end && a < pattern.len() && pattern[a] == 0x30 {
+        a += 1;
+    }
+    let mut b = b_start;
+    while b < b_end && b < pattern.len() && pattern[b] == 0x30 {
+        b += 1;
+    }
+    let a_digits: Vec<u32> = digits_of(pattern, a, a_end);
+    let b_digits: Vec<u32> = digits_of(pattern, b, b_end);
+    if a_digits.len() < b_digits.len() {
+        return Ordering::Less;
+    }
+    if a_digits.len() > b_digits.len() {
+        return Ordering::Greater;
+    }
+    compare(&a_digits, &b_digits)
+}
+
+fn digits_of(pattern: &[u32], start: usize, end: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut at = start;
+    while at < end && at < pattern.len() {
+        out.push(pattern[at]);
+        at += 1;
+    }
+    out
+}
+
+/// A quantifier: its bounds and whether it is greedy.
+#[derive(Clone, Copy)]
+pub(crate) struct Quantifier {
+    pub min: u64,
+    pub max: u64,
+    pub greedy: bool,
+}
+
+/// Whether a QuantifierPrefix in braces starts at `at`: `{n}`, `{n,}` or `{n,m}`.
+pub(crate) fn braces_at(pattern: &[u32], at: usize) -> bool {
+    if peek(pattern, at) != 0x7b {
+        return false;
+    }
+    let mut i = plus(at, 1);
+    if !is_digit(peek(pattern, i)) {
+        return false;
+    }
+    while i < pattern.len() && is_digit(peek(pattern, i)) {
+        i += 1;
+    }
+    if peek(pattern, i) == 0x7d {
+        return true;
+    }
+    if peek(pattern, i) != 0x2c || i >= pattern.len() {
+        return false;
+    }
+    i += 1;
+    while i < pattern.len() && is_digit(peek(pattern, i)) {
+        i += 1;
+    }
+    peek(pattern, i) == 0x7d
+}
+
+/// Reads a Quantifier at `p.at` if one is there (§22.2.1 Quantifier), with the early error of `{n,m}` for `n > m`.
+pub(crate) fn quantifier(p: &mut Parser, pattern: &[u32]) -> Result<Option<Quantifier>, PatternError> {
+    let start = p.at;
+    let unit = peek(pattern, start);
+    let (min, max) = if unit == 0x2a {
+        skip(p, 1);
+        (0, UNBOUNDED)
+    } else if unit == 0x2b {
+        skip(p, 1);
+        (1, UNBOUNDED)
+    } else if unit == 0x3f {
+        skip(p, 1);
+        (0, 1)
+    } else if braces_at(pattern, start) {
+        skip(p, 1);
+        let min_start = p.at;
+        let Some(min) = decimal(p, pattern) else { return fail(start, Problem::Internal) };
+        let min_end = p.at;
+        if eat(p, pattern, 0x7d) {
+            (min, min)
+        } else {
+            skip(p, 1);
+            if eat(p, pattern, 0x7d) {
+                (min, UNBOUNDED)
+            } else {
+                let max_start = p.at;
+                let Some(max) = decimal(p, pattern) else { return fail(start, Problem::Internal) };
+                let max_end = p.at;
+                if !eat(p, pattern, 0x7d) {
+                    return fail(start, Problem::Internal);
+                }
+                if compare_digits(pattern, min_start, min_end, max_start, max_end) == Ordering::Greater {
+                    return fail(start, Problem::QuantifierOutOfOrder);
+                }
+                (min, max)
+            }
+        }
+    } else {
+        return Ok(None);
+    };
+    let greedy = !eat(p, pattern, 0x3f);
+    Ok(Some(Quantifier { min, max, greedy }))
+}
+
+/// The value of four hexadecimal digits at `at`, if they are there.
+pub(crate) fn hex4(pattern: &[u32], at: usize) -> Option<u32> {
+    if at > usize::MAX - 4 {
+        return None;
+    }
+    let a = hex_value(peek(pattern, at))?;
+    let b = hex_value(peek(pattern, at + 1))?;
+    let c = hex_value(peek(pattern, at + 2))?;
+    let d = hex_value(peek(pattern, at + 3))?;
+    Some(((a * 16 + b) * 16 + c) * 16 + d)
+}
+
+/// RegExpUnicodeEscapeSequence after its `\u`, at `p.at`: in Unicode mode (`unicode`) `{CodePoint}`, or four
+/// hexadecimal digits; outside it, four digits. If characters are code points (`by_code_point`), a lead surrogate and a
+/// `\u` trail surrogate after it are one. Moves past it and returns its value, or None without moving.
+pub(crate) fn unicode_escape(p: &mut Parser, pattern: &[u32], unicode: bool, by_code_point: bool) -> Option<u32> {
+    let start = p.at;
+    if unicode && peek(pattern, start) == 0x7b {
+        let mut at = plus(start, 1);
+        let mut value: u32 = 0;
+        let mut any = false;
+        while at < pattern.len() {
+            let unit = peek(pattern, at);
+            if unit == 0x7d {
+                if !any {
+                    return None;
+                }
+                p.at = at + 1;
+                return Some(value);
+            }
+            let digit = hex_value(unit)?;
+            if value > MAX_CODE_POINT / 16 {
+                return None;
+            }
+            value = value * 16 + digit;
+            if value > MAX_CODE_POINT {
+                return None;
+            }
+            any = true;
+            at += 1;
+        }
+        return None;
+    }
+    let value = hex4(pattern, start)?;
+    p.at = plus(start, 4);
+    if by_code_point && is_lead(value) && p.at < usize::MAX - 6 && peek(pattern, p.at) == 0x5c
+        && peek(pattern, plus(p.at, 1)) == 0x75
+    {
+        if let Some(trail) = hex4(pattern, p.at + 2) {
+            if is_trail(trail) {
+                p.at += 6;
+                return Some(pair(value, trail));
+            }
+        }
+    }
+    Some(value)
+}
+
+/// LegacyOctalEscapeSequence (B.1.2) at `p.at`, whose first character is an octal digit: up to three octal digits
+/// whose value is at most 0o377. Moves past it and returns its value.
+pub(crate) fn legacy_octal(p: &mut Parser, pattern: &[u32]) -> u32 {
+    let first = peek(pattern, p.at);
+    if !(first >= 0x30 && first <= 0x37) {
+        return 0;
+    }
+    let mut value = first - 0x30;
+    skip(p, 1);
+    let second = peek(pattern, p.at);
+    if !(second >= 0x30 && second <= 0x37) {
+        return value;
+    }
+    value = value * 8 + (second - 0x30);
+    skip(p, 1);
+    if first > 0x33 {
+        return value;
+    }
+    let third = peek(pattern, p.at);
+    if !(third >= 0x30 && third <= 0x37) {
+        return value;
+    }
+    skip(p, 1);
+    value * 8 + (third - 0x30)
+}
+
+/// The character of a CharacterEscape (§22.2.1, B.1.2) whose first character, after the `\`, is at `p.at`, with the
+/// value it stands for; None if none starts there, leaving `p.at` where it was. `in_class` adds `\c` with a digit or
+/// `_` outside Unicode mode (ClassControlLetter). DecimalEscape, CharacterClassEscape, `\b` and `\k` are not handled
+/// here.
+pub(crate) fn character_escape(p: &mut Parser, pattern: &[u32], in_class: bool) -> Result<u32, PatternError> {
+    let backslash = if p.at > 0 { p.at - 1 } else { 0 };
+    let unit = peek(pattern, p.at);
+    if unit == END {
+        return fail(backslash, Problem::InvalidEscape);
+    }
+    // ControlEscape.
+    if unit == 0x66 {
+        skip(p, 1);
+        return Ok(0x0c);
+    }
+    if unit == 0x6e {
+        skip(p, 1);
+        return Ok(0x0a);
+    }
+    if unit == 0x72 {
+        skip(p, 1);
+        return Ok(0x0d);
+    }
+    if unit == 0x74 {
+        skip(p, 1);
+        return Ok(0x09);
+    }
+    if unit == 0x76 {
+        skip(p, 1);
+        return Ok(0x0b);
+    }
+    if unit == 0x63 {
+        let letter = peek(pattern, plus(p.at, 1));
+        if is_ascii_letter(letter) {
+            skip(p, 2);
+            return Ok(letter % 32);
+        }
+        if !p.unicode && in_class && (is_digit(letter) || letter == 0x5f) {
+            skip(p, 2);
+            return Ok(letter % 32);
+        }
+        return fail(backslash, Problem::InvalidEscape);
+    }
+    if unit == 0x30 {
+        let next = peek(pattern, plus(p.at, 1));
+        if !is_digit(next) {
+            skip(p, 1);
+            return Ok(0);
+        }
+        if p.unicode {
+            return fail(backslash, Problem::InvalidEscape);
+        }
+        return Ok(legacy_octal(p, pattern));
+    }
+    if unit == 0x78 {
+        let high = hex_value(peek(pattern, plus(p.at, 1)));
+        let low = hex_value(peek(pattern, plus(p.at, 2)));
+        if let (Some(h), Some(l)) = (high, low) {
+            skip(p, 3);
+            return Ok(h * 16 + l);
+        }
+        if p.unicode {
+            return fail(backslash, Problem::InvalidEscape);
+        }
+        skip(p, 1);
+        return Ok(0x78);
+    }
+    if unit == 0x75 {
+        skip(p, 1);
+        if let Some(value) = unicode_escape(p, pattern, p.unicode, p.by_code_point) {
+            return Ok(value);
+        }
+        if p.unicode {
+            return fail(backslash, Problem::InvalidUnicodeEscape);
+        }
+        return Ok(0x75);
+    }
+    if p.unicode {
+        // IdentityEscape[+UnicodeMode]: a SyntaxCharacter or `/`.
+        if is_syntax_character(unit) || unit == 0x2f {
+            skip(p, 1);
+            return Ok(unit);
+        }
+        return fail(backslash, Problem::InvalidEscape);
+    }
+    // Annex B: legacy octal, and any other character but `c`, and `k` with named groups.
+    if unit >= 0x31 && unit <= 0x37 {
+        return Ok(legacy_octal(p, pattern));
+    }
+    if unit == 0x6b && p.named {
+        return fail(backslash, Problem::InvalidEscape);
+    }
+    skip(p, 1);
+    Ok(unit)
+}
+
+/// Whether `code` may start a group name (IdentifierStartChar, §12.7), or go on in one (IdentifierPartChar).
+fn is_in_name(p: &mut Parser, code: u32, first: bool) -> bool {
+    if code < 0x80 {
+        return is_ascii_letter(code) || code == 0x24 || code == 0x5f || (is_digit(code) && !first);
+    }
+    if p.name_starts.len() == 0 {
+        p.name_starts = binary_set(tables::ID_START);
+        p.name_parts = binary_set(tables::ID_CONTINUE);
+    }
+    if first {
+        return contains(&p.name_starts, code);
+    }
+    code == 0x200c || code == 0x200d || contains(&p.name_parts, code)
+}
+
+fn binary_set(index: usize) -> Vec<Range> {
+    match tables::BINARY_SETS.get(index) {
+        Some(&bytes) => decode_set(bytes),
+        None => Vec::new(),
+    }
+}
+
+/// GroupName (§22.2.1) after its `<`, at `p.at`: a RegExpIdentifierName and `>`. Returns the name (CapturingGroupName).
+pub(crate) fn group_name(p: &mut Parser, pattern: &[u32]) -> Result<String, PatternError> {
+    let start = p.at;
+    let mut name = String::new();
+    let mut first = true;
+    while p.at < pattern.len() {
+        let before = p.at;
+        let unit = peek(pattern, before);
+        if unit == 0x3e {
+            if first {
+                return fail(start, Problem::InvalidGroupName);
+            }
+            skip(p, 1);
+            return Ok(name);
+        }
+        let code = if unit == 0x5c {
+            skip(p, 1);
+            if !eat(p, pattern, 0x75) {
+                return fail(before, Problem::InvalidGroupName);
+            }
+            match unicode_escape(p, pattern, true, true) {
+                Some(code) => code,
+                None => return fail(before, Problem::InvalidGroupName),
+            }
+        } else {
+            // A surrogate pair is one character of a name in every mode.
+            match char_at(pattern, before, true) {
+                Some((code, width)) => {
+                    skip(p, width);
+                    code
+                }
+                None => return fail(before, Problem::InvalidGroupName),
+            }
+        };
+        let is_right = is_in_name(p, code, first);
+        match char::from_u32(code) {
+            Some(c) if is_right => name.push(c),
+            _ => return fail(before, Problem::InvalidGroupName),
+        }
+        first = false;
+        progressed(p, pattern, before)?;
+    }
+    fail(start, Problem::InvalidGroupName)
+}

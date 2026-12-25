@@ -1,0 +1,91 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A crate that proves of itself that it does nothing but allocate (`specs/Allows.antt`), and calls all of strike. Its proof
+//! fails if strike does not say the same of its own functions.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use strike::{Limits, MAX_NESTING, MAX_PROGRAM, Match, PatternError, PatternProblem, Regex, SearchError, UNICODE_VERSION, escape, utf16};
+
+pub fn numbers() -> (usize, usize, u8) {
+    (MAX_NESTING, MAX_PROGRAM, UNICODE_VERSION.0)
+}
+
+/// What an error says.
+pub fn told(error: PatternError) -> (String, usize, bool) {
+    (error.to_string(), error.at(), error.problem() == PatternProblem::TooDeep)
+}
+
+pub fn stopped(error: SearchError) -> String {
+    error.to_string()
+}
+
+pub fn regex(pattern: &str) -> Result<Regex, PatternError> {
+    Ok(Regex::new(&escape(pattern), "i")?.with_limits(Limits::new().steps(1_000).memory(1_000)))
+}
+
+/// The bytes of a match and of its groups.
+pub fn size(found: &Match<'_, '_>) -> usize {
+    let mut bytes = found.end().saturating_sub(found.start()).saturating_add(found.as_str().len());
+    if let Some(text) = found.group(1) {
+        bytes = bytes.saturating_add(text.len());
+    }
+    if let Some((_, end)) = found.group_range(2) {
+        bytes = bytes.saturating_add(end);
+    }
+    match found.name("a") {
+        Some(text) => bytes.saturating_add(text.len()),
+        None => bytes,
+    }
+}
+
+/// What comes before the first match. That a match is a part of the text is promised, so the text can be cut there.
+pub fn before<'t>(regex: &Regex, text: &'t str) -> Result<&'t str, SearchError> {
+    match regex.find(text)? {
+        Some(found) => Ok(text.split_at(found.start()).0),
+        None => Ok(text),
+    }
+}
+
+/// What comes after each match, by a loop over them.
+pub fn after_each<'t>(regex: &Regex, text: &'t str) -> Result<Vec<&'t str>, SearchError> {
+    let mut out = Vec::new();
+    for found in regex.matches(text) {
+        out.push(text.split_at(found?.end()).1);
+    }
+    Ok(out)
+}
+
+pub fn all(regex: &Regex, text: &str) -> Result<usize, SearchError> {
+    let mut bytes: usize = 0;
+    if regex.is_match(text)? {
+        bytes = bytes.saturating_add(regex.replace(text, "$1")?.len()).saturating_add(regex.replace_all(text, "$&")?.len());
+    }
+    if let Some(found) = regex.find_at(text, 0)? {
+        bytes = bytes.saturating_add(size(&found));
+    }
+    for part in regex.split(text)? {
+        bytes = bytes.saturating_add(part.len());
+    }
+    Ok(bytes.saturating_add(regex.group_count()).saturating_add(regex.group_names().len()))
+}
+
+/// Two searches of UTF-16 from one budget, which only gets less.
+pub fn of_units(regex: &utf16::Regex, text: &[u16], steps: &mut u64) -> Result<usize, SearchError>
+    ensures { steps.new ≤ steps.old }
+{
+    let mut count = regex.group_count().saturating_add(regex.group_names().len()).saturating_add(regex.size());
+    if let Some(groups) = regex.find_at(text, 0, steps, 1_000)? {
+        count = count.saturating_add(groups.len());
+    }
+    if let Some(groups) = regex.match_at(text, 1, steps, 1_000)? {
+        count = count.saturating_add(groups.len());
+    }
+    Ok(count)
+}
+
+pub fn compiled(pattern: &[u16]) -> Result<utf16::Regex, PatternError> {
+    utf16::Regex::new(pattern, "u")
+}

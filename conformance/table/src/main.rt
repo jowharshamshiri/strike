@@ -1,0 +1,366 @@
+// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes src/tables.rt into the folder OUT, made from the files of the Unicode Character Database that fetch.sh puts in the
+//! folder DATA:
+//!
+//!     table DATA OUT
+//!
+//! It stops at anything in the files that it does not know.
+
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+const CODES: usize = 0x110000;
+
+/// The binary properties of ECMA-262's table of them, each with its alias and the file that lists it.
+const BINARY: [(&str, &str, &str); 53] = [
+    ("ASCII", "", ""),
+    ("ASCII_Hex_Digit", "AHex", "PropList.txt"),
+    ("Alphabetic", "Alpha", "DerivedCoreProperties.txt"),
+    ("Any", "", ""),
+    ("Assigned", "", ""),
+    ("Bidi_Control", "Bidi_C", "PropList.txt"),
+    ("Bidi_Mirrored", "Bidi_M", "DerivedBinaryProperties.txt"),
+    ("Case_Ignorable", "CI", "DerivedCoreProperties.txt"),
+    ("Cased", "", "DerivedCoreProperties.txt"),
+    ("Changes_When_Casefolded", "CWCF", "DerivedCoreProperties.txt"),
+    ("Changes_When_Casemapped", "CWCM", "DerivedCoreProperties.txt"),
+    ("Changes_When_Lowercased", "CWL", "DerivedCoreProperties.txt"),
+    ("Changes_When_NFKC_Casefolded", "CWKCF", "DerivedNormalizationProps.txt"),
+    ("Changes_When_Titlecased", "CWT", "DerivedCoreProperties.txt"),
+    ("Changes_When_Uppercased", "CWU", "DerivedCoreProperties.txt"),
+    ("Dash", "", "PropList.txt"),
+    ("Default_Ignorable_Code_Point", "DI", "DerivedCoreProperties.txt"),
+    ("Deprecated", "Dep", "PropList.txt"),
+    ("Diacritic", "Dia", "PropList.txt"),
+    ("Emoji", "", "emoji-data.txt"),
+    ("Emoji_Component", "EComp", "emoji-data.txt"),
+    ("Emoji_Modifier", "EMod", "emoji-data.txt"),
+    ("Emoji_Modifier_Base", "EBase", "emoji-data.txt"),
+    ("Emoji_Presentation", "EPres", "emoji-data.txt"),
+    ("Extended_Pictographic", "ExtPict", "emoji-data.txt"),
+    ("Extender", "Ext", "PropList.txt"),
+    ("Grapheme_Base", "Gr_Base", "DerivedCoreProperties.txt"),
+    ("Grapheme_Extend", "Gr_Ext", "DerivedCoreProperties.txt"),
+    ("Hex_Digit", "Hex", "PropList.txt"),
+    ("IDS_Binary_Operator", "IDSB", "PropList.txt"),
+    ("IDS_Trinary_Operator", "IDST", "PropList.txt"),
+    ("ID_Continue", "IDC", "DerivedCoreProperties.txt"),
+    ("ID_Start", "IDS", "DerivedCoreProperties.txt"),
+    ("Ideographic", "Ideo", "PropList.txt"),
+    ("Join_Control", "Join_C", "PropList.txt"),
+    ("Logical_Order_Exception", "LOE", "PropList.txt"),
+    ("Lowercase", "Lower", "DerivedCoreProperties.txt"),
+    ("Math", "", "DerivedCoreProperties.txt"),
+    ("Noncharacter_Code_Point", "NChar", "PropList.txt"),
+    ("Pattern_Syntax", "Pat_Syn", "PropList.txt"),
+    ("Pattern_White_Space", "Pat_WS", "PropList.txt"),
+    ("Quotation_Mark", "QMark", "PropList.txt"),
+    ("Radical", "", "PropList.txt"),
+    ("Regional_Indicator", "RI", "PropList.txt"),
+    ("Sentence_Terminal", "STerm", "PropList.txt"),
+    ("Soft_Dotted", "SD", "PropList.txt"),
+    ("Terminal_Punctuation", "Term", "PropList.txt"),
+    ("Unified_Ideograph", "UIdeo", "PropList.txt"),
+    ("Uppercase", "Upper", "DerivedCoreProperties.txt"),
+    ("Variation_Selector", "VS", "PropList.txt"),
+    ("White_Space", "space", "PropList.txt"),
+    ("XID_Continue", "XIDC", "DerivedCoreProperties.txt"),
+    ("XID_Start", "XIDS", "DerivedCoreProperties.txt"),
+];
+
+/// The binary properties of strings of ECMA-262's table of them. The last is all the others together.
+const STRINGS: [&str; 7] = [
+    "Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji_Modifier_Sequence", "RGI_Emoji_Flag_Sequence", "RGI_Emoji_Tag_Sequence",
+    "RGI_Emoji_ZWJ_Sequence", "RGI_Emoji",
+];
+
+/// The groups of categories, by what each joins.
+const GROUPS: [(&str, &str); 8] = [
+    ("C", "Cc Cf Cn Co Cs"), ("L", "Ll Lm Lo Lt Lu"), ("LC", "Ll Lt Lu"), ("M", "Mc Me Mn"), ("N", "Nd Nl No"),
+    ("P", "Pc Pd Pe Pf Pi Po Ps"), ("S", "Sc Sk Sm So"), ("Z", "Zl Zp Zs"),
+];
+
+/// WhiteSpace without its characters of category Zs, and LineTerminator.
+const SPACES: [usize; 8] = [0x9, 0xb, 0xc, 0xfeff, 0xa, 0xd, 0x2028, 0x2029];
+
+fn number(text: &str) -> usize {
+    usize::from_str_radix(text.trim(), 16).expect("a code point")
+}
+
+/// `A..B` or `A`, as its first and last.
+fn range(text: &str) -> (usize, usize) {
+    match text.split_once("..") {
+        Some((first, last)) => (number(first), number(last)),
+        None => (number(text), number(text)),
+    }
+}
+
+/// The fields of each line of a file, without comments.
+fn rows(folder: &str, file: &str) -> Vec<Vec<String>> {
+    let whole = std::fs::read_to_string(format!("{folder}/{file}")).expect(file);
+    let mut out = Vec::new();
+    for line in whole.lines() {
+        let line = line.split('#').next().unwrap();
+        if !line.trim().is_empty() {
+            out.push(line.split(';').map(|field| field.trim().to_string()).collect());
+        }
+    }
+    out
+}
+
+/// A number in hexadecimal digits: `d` is the byte 0x60 + d if another follows, and 0x40 + d at the end.
+fn encode(out: &mut String, value: usize) {
+    let digits = format!("{value:x}");
+    for (i, digit) in digits.chars().enumerate() {
+        let mark = if i + 1 == digits.len() { 0x40 } else { 0x60 };
+        out.push(char::from_u32(mark + digit.to_digit(16).unwrap()).unwrap());
+    }
+}
+
+/// Ascending ranges, those that touch joined.
+fn ranges(codes: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for code in codes {
+        match out.last_mut() {
+            Some((_, last)) if *last + 1 == code => *last = code,
+            _ => out.push((code, code)),
+        }
+    }
+    out
+}
+
+fn encode_set(codes: impl Iterator<Item = usize>) -> String {
+    let mut out = String::new();
+    let mut after = 0;
+    for (first, last) in ranges(codes) {
+        encode(&mut out, first - after);
+        encode(&mut out, last - first);
+        after = last + 1;
+    }
+    out
+}
+
+/// The code points that have a property by a file whose lines are `CODES ; PROPERTY`.
+fn having(rows: &[Vec<String>], property: &str) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for row in rows {
+        if row.len() == 2 && row[1] == property {
+            let (first, last) = range(&row[0]);
+            out.extend(first..=last);
+        }
+    }
+    assert!(!out.is_empty(), "no code point has {property}");
+    out
+}
+
+fn texts(out: &mut String, about: &str, name: &str, items: &[String]) {
+    write!(out, "/// {about}\npub(crate) static {name}: [&[u8]; {}] = [\n", items.len()).unwrap();
+    for item in items {
+        // Only `\` would need an escape, and no digit is that.
+        assert!(!item.contains(['\\', '"']));
+        writeln!(out, "    b\"{item}\",").unwrap();
+    }
+    out.push_str("];\n\n");
+}
+
+fn numbers(out: &mut String, about: &str, name: &str, kind: &str, items: &[String]) {
+    write!(out, "/// {about}\npub(crate) static {name}: [{kind}; {}] = [\n", items.len()).unwrap();
+    for line in items.chunks(16) {
+        writeln!(out, "    {},", line.join(", ")).unwrap();
+    }
+    out.push_str("];\n\n");
+}
+
+/// The names that stand for a set, and each one's set.
+fn names(out: &mut String, about: &str, table: &str, sets: &str, kind: &str, names: &[(String, usize)]) {
+    let all: Vec<String> = names.iter().map(|(name, _)| name.clone()).collect();
+    texts(out, about, &format!("{table}_NAMES"), &all);
+    let places: Vec<String> = names.iter().map(|(_, set)| set.to_string()).collect();
+    numbers(out, &format!("The index in {sets} of each of those names."), &format!("{table}_OF_NAME"), kind, &places);
+}
+
+fn hex(items: impl Iterator<Item = usize>) -> Vec<String> {
+    items.map(|item| format!("{item:#x}")).collect()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, data, folder] = args.as_slice() else { panic!("usage: table DATA OUT") };
+    let read = |file: &str| rows(data, file);
+
+    let aliases = read("PropertyValueAliases.txt");
+    let of_kind = |kind: &str| -> Vec<Vec<String>> {
+        aliases.iter().filter(|row| row[0] == kind).map(|row| row[1..].to_vec()).collect()
+    };
+    let unicode_data = read("UnicodeData.txt");
+    let mut categories = vec![String::from("Cn"); CODES];
+    let mut first = None;
+    for row in &unicode_data {
+        let code = number(&row[0]);
+        if row[1].ends_with(", First>") {
+            first = Some(code);
+        } else {
+            let from = if row[1].ends_with(", Last>") { first.take().expect("a First") } else { code };
+            categories[from..=code].fill(row[2].clone());
+        }
+    }
+    let is_in = |code: usize, group: &str| group.split(' ').any(|it| it == categories[code]);
+
+    let mut out = String::from(
+        "// Copyright 2026 The strike contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Made by conformance/table from the Unicode Character Database, whose licence is in NOTICE: do not edit.
+
+//! What Unicode says of characters, as far as patterns ask for it.
+//!
+//! A set is a text of numbers in hexadecimal digits: a digit `d` that another follows is the byte 0x60 + d, and the last digit of a number
+//! is the byte 0x40 + d. A set of code points is its ranges, each as how far it starts after the end of the one before it, and its length
+//! less one. A list of strings is each string's length and then its code points, the strings in ascending order.
+
+/// The version of Unicode that `\\p{…}`, group names and the flag `i` go by.
+pub const UNICODE_VERSION: (u8, u8, u8) = (17, 0, 0);
+
+",
+    );
+
+    let mut folds = BTreeMap::new();
+    for row in read("CaseFolding.txt") {
+        match row[1].as_str() {
+            "C" | "S" => {
+                folds.insert(number(&row[0]), number(&row[2]));
+            }
+            "F" | "T" => {}
+            other => panic!("a case folding of status {other}"),
+        }
+    }
+    writeln!(out, "/// How many code points have another as their simple case folding.\npub(crate) const FOLD_COUNT: usize = {};\n", folds.len()).unwrap();
+    numbers(&mut out, "Those code points, ascending.", "FOLD_FROM", "u32", &hex(folds.keys().copied()));
+    numbers(&mut out, "What each of them folds to.", "FOLD_TO", "u32", &hex(folds.values().copied()));
+
+    // The upper case of each code unit, if it is one code unit and does not take a character to ASCII.
+    let mut uppers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for row in &unicode_data {
+        if !row[12].is_empty() {
+            uppers.insert(number(&row[0]), vec![number(&row[12])]);
+        }
+    }
+    for row in read("SpecialCasing.txt") {
+        if row.len() == 5 && row[4].is_empty() {
+            uppers.insert(number(&row[0]), row[3].split_whitespace().map(number).collect());
+        }
+    }
+    let uppers: Vec<(usize, usize)> = uppers.iter()
+        .filter(|(from, to)| to.len() == 1 && **from < 0x10000 && to[0] < 0x10000 && to[0] != **from && !(**from >= 0x80 && to[0] < 0x80))
+        .map(|(from, to)| (*from, to[0]))
+        .collect();
+    writeln!(out, "/// How many code units the flag `i` changes without `u` or `v`: to their upper case.\npub(crate) const UPPER_COUNT: usize = {};\n", uppers.len()).unwrap();
+    numbers(&mut out, "Those code units, ascending.", "UPPER_FROM", "u16", &hex(uppers.iter().map(|it| it.0)));
+    numbers(&mut out, "What each of them becomes.", "UPPER_TO", "u16", &hex(uppers.iter().map(|it| it.1)));
+
+    let spaces = ranges((0..CODES).filter(|&code| SPACES.contains(&code) || categories[code] == "Zs"));
+    writeln!(out, "/// How many ranges `\\s` has.\npub(crate) const SPACE_RANGES: usize = {};\n", spaces.len()).unwrap();
+    numbers(&mut out, "The first code point of each of them, ascending.", "SPACE_FIRST", "u32", &hex(spaces.iter().map(|it| it.0)));
+    numbers(&mut out, "The last of each.", "SPACE_LAST", "u32", &hex(spaces.iter().map(|it| it.1)));
+
+    let mut sets = Vec::new();
+    let mut named = Vec::new();
+    for row in of_kind("gc") {
+        let group = GROUPS.iter().find(|it| it.0 == row[0]).map_or(row[0].as_str(), |it| it.1);
+        named.extend(row.iter().map(|name| (name.clone(), sets.len())));
+        sets.push(encode_set((0..CODES).filter(|&code| is_in(code, group))));
+    }
+    names(&mut out, "The values of General_Category, by all their names.", "CATEGORY", "`CATEGORY_SETS`", "u8", &named);
+    texts(&mut out, "The code points of each category or group of them.", "CATEGORY_SETS", &sets);
+
+    let scripts = of_kind("sc");
+    let by_long = |name: &str| scripts.iter().position(|row| row[1] == name).expect("a script's name");
+    let by_short = |name: &str| scripts.iter().position(|row| row[0] == name).expect("a script's alias");
+    let mut script = vec![by_short("Zzzz"); CODES];
+    for row in read("Scripts.txt") {
+        let (first, last) = range(&row[0]);
+        script[first..=last].fill(by_long(&row[1]));
+    }
+    let mut extensions: Vec<Vec<usize>> = script.iter().map(|&it| vec![it]).collect();
+    for row in read("ScriptExtensions.txt") {
+        let (first, last) = range(&row[0]);
+        let all: Vec<usize> = row[1].split_whitespace().map(by_short).collect();
+        extensions[first..=last].fill(all);
+    }
+    let mut in_script: Vec<Vec<usize>> = vec![Vec::new(); scripts.len()];
+    let mut in_extension: Vec<Vec<usize>> = vec![Vec::new(); scripts.len()];
+    for code in 0..CODES {
+        in_script[script[code]].push(code);
+        for &it in &extensions[code] {
+            in_extension[it].push(code);
+        }
+    }
+    let mut named = Vec::new();
+    for (i, row) in scripts.iter().enumerate() {
+        named.extend(row.iter().map(|name| (name.clone(), i)));
+    }
+    names(&mut out, "The scripts, by all their names.", "SCRIPT", "`SCRIPT_SETS` and `EXTENSION_SETS`", "u16", &named);
+    let encoded = |sets: Vec<Vec<usize>>| -> Vec<String> { sets.into_iter().map(|set| encode_set(set.into_iter())).collect() };
+    texts(&mut out, "The code points whose Script is each of them.", "SCRIPT_SETS", &encoded(in_script));
+    texts(&mut out, "The code points whose Script_Extensions have each of them.", "EXTENSION_SETS", &encoded(in_extension));
+
+    let mut files: BTreeMap<&str, Vec<Vec<String>>> = BTreeMap::new();
+    let mut sets = Vec::new();
+    let mut named = Vec::new();
+    for (i, (name, alias, file)) in BINARY.into_iter().enumerate() {
+        named.push((name.to_string(), i));
+        if alias != "" {
+            named.push((alias.to_string(), i));
+        }
+        sets.push(match name {
+            "ASCII" => encode_set(0..0x80),
+            "Any" => encode_set(0..CODES),
+            "Assigned" => encode_set((0..CODES).filter(|&code| categories[code] != "Cn")),
+            _ => encode_set(having(files.entry(file).or_insert_with(|| read(file)), name).into_iter()),
+        });
+        for (is, constant) in [("ID_Start", "ID_START"), ("ID_Continue", "ID_CONTINUE")] {
+            if name == is {
+                writeln!(out, "/// The index of {name} in `BINARY_SETS`.\npub(crate) const {constant}: usize = {i};\n").unwrap();
+            }
+        }
+    }
+    names(&mut out, "The binary properties, by all their names.", "BINARY", "`BINARY_SETS`", "u8", &named);
+    texts(&mut out, "The code points of each binary property.", "BINARY_SETS", &sets);
+
+    let mut singles: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); STRINGS.len()];
+    let mut strings: Vec<BTreeSet<Vec<usize>>> = vec![BTreeSet::new(); STRINGS.len()];
+    let mut lines = read("emoji-sequences.txt");
+    lines.extend(read("emoji-zwj-sequences.txt"));
+    let last = STRINGS.len() - 1;
+    for row in &lines {
+        let i = STRINGS[..last].iter().position(|name| *name == row[1]).expect("a known kind of sequence");
+        let codes: Vec<usize> = if row[0].contains("..") { Vec::new() } else { row[0].split(' ').map(number).collect() };
+        if codes.len() > 1 {
+            strings[i].insert(codes);
+        } else {
+            let (first, end) = range(&row[0]);
+            singles[i].extend(first..=end);
+            singles[last].extend(first..=end);
+        }
+    }
+    writeln!(out, "/// The index of RGI_Emoji in the next three tables.\npub(crate) const RGI_EMOJI: usize = {last};\n").unwrap();
+    texts(&mut out, "The properties of strings.", "STRING_NAMES", &STRINGS.map(String::from));
+    let sets: Vec<String> = singles.into_iter().map(|set| encode_set(set.into_iter())).collect();
+    texts(&mut out, "The single code points of each.", "STRING_SETS", &sets);
+    let lists: Vec<String> = strings.into_iter().map(|list| {
+        let mut text = String::new();
+        for string in list {
+            encode(&mut text, string.len());
+            for code in string {
+                encode(&mut text, code);
+            }
+        }
+        text
+    }).collect();
+    texts(&mut out, "The longer strings of each, and none for RGI_Emoji, which has those of all the others.", "STRING_LISTS", &lists);
+    std::fs::write(format!("{folder}/tables.rt"), out.trim_end().to_string() + "\n").expect("tables.rt");
+}

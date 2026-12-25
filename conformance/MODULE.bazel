@@ -1,0 +1,18 @@
+# Copyright 2026 The strike contributors
+# SPDX-License-Identifier: Apache-2.0
+
+module(
+    name = "conformance",
+)
+
+# tools/bazel.sh says where the toolchain's Rattle is.
+bazel_dep(name = "rattle", version = "0.3.58")
+
+bazel_dep(name = "can.strike", repo_name = "strike")
+local_path_override(
+    module_name = "can.strike",
+    path = "..",
+)
+
+# run.sh says where this is, since fetch.sh gets it by its commit.
+bazel_dep(name = "can.diamondback", version = "0.6.180", repo_name = "diamondback")

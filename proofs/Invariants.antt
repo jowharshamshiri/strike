@@ -1,0 +1,327 @@
+-- Copyright 2026 The strike contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loop invariants and measures. A loop over a list counts toward its end; a loop of the parser ends because `progressed` makes each
+-- pass move forward within the pattern; the matcher's loops end because each pass takes a step of those that are left.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.strike.crate.given as given
+from Rattle.strike.specs.Matches use left_of
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub unicode-read_number {𝓁} : given.unicode-read_number-given {𝓁, _}
+unicode-read_number = record {
+  loop-i = λ now. (now.at ≤ now.i) × (now.i ≤ length now.bytes.now);
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub unicode-decode_set {𝓁} : given.unicode-decode_set-given {𝓁, _}
+unicode-decode_set = record {
+  loop-at = λ now. now.at ≤ length now.bytes.now;
+  loop-at-measure = λ now. length now.bytes - now.at;
+}
+
+abbrev pub unicode-decode_strings {𝓁} : given.unicode-decode_strings-given {𝓁, _}
+unicode-decode_strings = record {
+  loop-at = λ now. now.at ≤ length now.bytes.now;
+  loop-at-measure = λ now. length now.bytes - now.at;
+  loop-k = λ now. (now.after_count ≤ now.at) × (now.at ≤ length now.bytes.now);
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub unicode-names_equal {𝓁} : given.unicode-names_equal-given {𝓁, _}
+unicode-names_equal = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub unicode-find_name {𝓁} : given.unicode-find_name-given {𝓁, _}
+unicode-find_name = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.names - now.i;
+}
+
+abbrev pub unicode-search_u32 {𝓁} : given.unicode-search_u32-given {𝓁, _}
+unicode-search_u32 = record {
+  loop-low = λ now. now.high ≤ length now.table.now;
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub unicode-search_u16 {𝓁} : given.unicode-search_u16-given {𝓁, _}
+unicode-search_u16 = record {
+  loop-low = λ now. now.high ≤ length now.table.now;
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub sets-contains {𝓁} : given.sets-contains-given {𝓁, _}
+sets-contains = record {
+  loop-low = λ now. now.high ≤ length now.ranges.now;
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub sets-union {𝓁} : given.sets-union-given {𝓁, _}
+sets-union = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. (length now.a - now.i) + (length now.b - now.j);
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. length now.a - now.i;
+  loop-j = λ now. ⊤;
+  loop-j-measure = λ now. length now.b - now.j;
+}
+
+abbrev pub sets-intersection {𝓁} : given.sets-intersection-given {𝓁, _}
+sets-intersection = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. (length now.a - now.i) + (length now.b - now.j);
+}
+
+abbrev pub sets-complement {𝓁} : given.sets-complement-given {𝓁, _}
+sets-complement = record {
+  loop-i = λ now. (now.next ≤ now.top) ⊎ (now.open ≡ false);
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub sets-fold_domain {𝓁} : given.sets-fold_domain-given {𝓁, _}
+sets-fold_domain = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub sets-compare {𝓁} : given.sets-compare-given {𝓁, _}
+sets-compare = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub sets-filter_strings {𝓁} : given.sets-filter_strings-given {𝓁, _}
+sets-filter_strings = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. (length now.a - now.i) + (length now.b - now.j);
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub read-scan {𝓁} : given.read-scan-given {𝓁, _}
+read-scan = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.pattern - now.at;
+}
+
+abbrev pub read-decimal {𝓁} : given.read-decimal-given {𝓁, _}
+read-decimal = record {
+  loop-p = λ now. ⊤;
+  loop-p-measure = λ now. length now.pattern - now.p.at;
+}
+
+abbrev pub read-compare_digits {𝓁} : given.read-compare_digits-given {𝓁, _}
+read-compare_digits = record {
+  loop-a = λ now. ⊤;
+  loop-a-measure = λ now. now.a_end - now.a;
+  loop-b = λ now. ⊤;
+  loop-b-measure = λ now. now.b_end - now.b;
+}
+
+abbrev pub read-digits_of {𝓁} : given.read-digits_of-given {𝓁, _}
+read-digits_of = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. now.end - now.at;
+}
+
+abbrev pub read-braces_at {𝓁} : given.read-braces_at-given {𝓁, _}
+read-braces_at = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. length now.pattern - now.i;
+  loop-i-2 = λ now. ⊤;
+  loop-i-2-measure = λ now. length now.pattern - now.i;
+}
+
+abbrev pub read-unicode_escape {𝓁} : given.read-unicode_escape-given {𝓁, _}
+read-unicode_escape = record {
+  loop-at = λ now. now.value ≤ 1114111;
+  loop-at-measure = λ now. length now.pattern - now.at;
+}
+
+abbrev pub read-group_name {𝓁} : given.read-group_name-given {𝓁, _}
+read-group_name = record {
+  loop-p = λ now. ⊤;
+  loop-p-measure = λ now. length now.pattern - now.p.at;
+}
+
+abbrev pub class-class_ranges {𝓁} : given.class-class_ranges-given {𝓁, _}
+class-class_ranges = record {
+  loop-p = λ now. ⊤;
+  loop-p-measure = λ now. length now.pattern - now.p.at;
+}
+
+abbrev pub matcher-end_lookaround {𝓁} : given.matcher-end_lookaround-given {𝓁, _}
+matcher-end_lookaround = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.i;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.total - now.k;
+}
+
+abbrev pub matcher-captures {𝓁} : given.matcher-captures-given {𝓁, _}
+matcher-captures = record {
+  loop-group = λ now. ⊤;
+  loop-group-measure = λ now. now.slots - now.group;
+}
+
+abbrev pub unicode-first_from_u32 {𝓁} : given.unicode-first_from_u32-given {𝓁, _}
+unicode-first_from_u32 = record {
+  loop-low = λ now. now.high ≤ length now.table.now;
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub unicode-first_from_u16 {𝓁} : given.unicode-first_from_u16-given {𝓁, _}
+unicode-first_from_u16 = record {
+  loop-low = λ now. now.high ≤ length now.table.now;
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub sets-canonical_set {𝓁} : given.sets-canonical_set-given {𝓁, _}
+sets-canonical_set = record {
+  loop-range = λ now. ⊤;
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub class-property_name {𝓁} : given.class-property_name-given {𝓁, _}
+class-property_name = record {
+  name = λ now. ⊤;
+  name-measure = λ now. length now.pattern - now.p.at;
+  value = λ now. ⊤;
+  value-measure = λ now. length now.pattern - now.p.at;
+}
+
+abbrev pub class-string_disjunction {𝓁} : given.class-string_disjunction-given {𝓁, _}
+class-string_disjunction = record {
+  loop-p = λ now. ⊤;
+  loop-p-measure = λ now. length now.pattern - now.p.at;
+}
+
+abbrev pub class-class_set {𝓁} : given.class-class_set-given {𝓁, _}
+class-class_set = record {
+  class = λ now. ⊤;
+  class-measure = λ now. length now.pattern - now.p.at;
+}
+
+abbrev pub tree-modifier_letters {𝓁} : given.tree-modifier_letters-given {𝓁, _}
+tree-modifier_letters = record {
+  loop-count = λ now. ⊤;
+  loop-count-measure = λ now. 4 - now.count;
+}
+
+abbrev pub tree-read_pattern {𝓁} : given.tree-read_pattern-given {𝓁, _}
+tree-read_pattern = record {
+  pattern = λ now. ⊤;
+  pattern-measure = λ now. length now.pattern - now.p.at;
+}
+
+abbrev pub tree-might_both_participate {𝓁} : given.tree-might_both_participate-given {𝓁, _}
+tree-might_both_participate = record {
+  outward = λ now. ⊤;
+  outward-measure = λ now. now.left;
+}
+
+abbrev pub tree-write_program {𝓁} : given.tree-write_program-given {𝓁, _}
+tree-write_program = record {
+  tasks = λ now. ⊤;
+  tasks-measure = λ now. now.left;
+  jumps = λ now. ⊤;
+  jumps-measure = λ now. length now.jumps - now.base;
+}
+
+abbrev pub matcher-utf8_backward {𝓁} : given.matcher-utf8_backward-given {𝓁, _}
+matcher-utf8_backward = record {
+  loop-at = λ now. now.at ≤ now.pos;
+  loop-at-measure = λ now. now.at;
+}
+
+abbrev pub matcher-match_string {𝓁} : given.matcher-match_string-given {𝓁, _}
+matcher-match_string = record {
+  loop-k = λ now. now.k ≤ length now.string.now;
+  loop-k-measure = λ now. length now.string - now.k;
+}
+
+abbrev pub matcher-match_capture {𝓁} : given.matcher-match_capture-given {𝓁, _}
+matcher-match_capture = record {
+  loop-left = λ now. ⊤;
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub matcher-first_with_key {𝓁} : given.matcher-first_with_key-given {𝓁, _}
+matcher-first_with_key = record {
+  loop-low = λ now. now.high ≤ length now.items.now;
+  loop-low-measure = λ now. now.high - now.low;
+}
+
+abbrev pub matcher-run_strings {𝓁} : given.matcher-run_strings-given {𝓁, _}
+matcher-run_strings = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.strings.items - now.k;
+}
+
+abbrev pub matcher-step {𝓁} : given.matcher-step-given {𝓁, _}
+matcher-step = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub matcher-attempt {𝓁} : given.matcher-attempt-given {𝓁, _}
+matcher-attempt = record {
+  run = λ now. now.left.old ≤ now.args.left.old;
+  run-measure = λ now. now.left;
+}
+
+abbrev pub matcher-search {𝓁} : given.matcher-search-given {𝓁, _}
+matcher-search = record {
+  starts = λ now. now.left.old ≤ now.args.left.old;
+  starts-measure = λ now. now.left;
+}
+
+abbrev pub replace-find_end {𝓁} : given.replace-find_end-given {𝓁, _}
+replace-find_end = record {
+  loop-k = λ now. ⊤;
+  loop-k-measure = λ now. length now.by - now.k;
+}
+
+abbrev pub replace-read_template {𝓁} : given.replace-read_template-given {𝓁, _}
+replace-read_template = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.bytes - now.at;
+}
+
+abbrev pub error-push_number {𝓁} : given.error-push_number-given {𝓁, _}
+error-push_number = record {
+  loop-count = λ now. now.count ≤ 20;
+  loop-count-measure = λ now. 20 - now.count;
+  loop-count-2 = λ now. now.count ≤ 20;
+  loop-count-2-measure = λ now. now.count;
+}
+
+abbrev pub regex-impl-Regex-replaced {𝓁} : given.regex-impl-Regex-replaced-given {𝓁, _}
+regex-impl-Regex-replaced = record {
+  matches = λ now. ⊤;
+  matches-measure = λ now. left_of now.matches;
+}
+
+abbrev pub regex-impl-Regex-split {𝓁} : given.regex-impl-Regex-split-given {𝓁, _}
+regex-impl-Regex-split = record {
+  matches = λ now. ⊤;
+  matches-measure = λ now. left_of now.matches;
+}

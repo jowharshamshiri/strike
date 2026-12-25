@@ -266,18 +266,15 @@ fn value_kind(p: &mut Parser, mode: Mode, value: ClassValue, at: usize) -> Resul
     let fold = fold_of(p, mode);
     let mut empty = false;
     let mut keyed: Vec<(u64, Vec<u32>)> = Vec::new();
-    for string in &strings {
+    // With ignoreCase they are folded already.
+    for string in strings {
         if string.len() == 0 {
             empty = true;
             continue;
         }
         grow(p, string.len(), at)?;
-        let mut canonical = Vec::new();
-        for &code in string {
-            canonical.push(canonicalize(code, fold));
-        }
-        let shortness = 0xffff_ffff - (canonical.len() as u64).min(0xffff_ffff);
-        keyed.push((key_of(&canonical, mode.backward) as u64 * 0x1_0000_0000 + shortness, canonical));
+        let shortness = 0xffff_ffff - (string.len() as u64).min(0xffff_ffff);
+        keyed.push((key_of(&string, mode.backward) as u64 * 0x1_0000_0000 + shortness, string));
     }
     keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut items: Vec<Vec<u32>> = Vec::new();

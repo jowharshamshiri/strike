@@ -42,8 +42,6 @@ pub(crate) enum Kind {
     /// A quantifier (RepeatMatcher, §22.2.2.3.1): each iteration first sets the groups that the body holds, `first` to
     /// `first + count - 1`, to undefined.
     Repeat { register: usize, min: u64, max: u64, greedy: bool, first: usize, count: usize, body: usize },
-    /// Nothing: an atom that is repeated 0 times.
-    Nothing,
 }
 
 /// An alternative of a disjunction: which one, and the place that the disjunction itself is in. Two groups that are in different
@@ -160,22 +158,10 @@ fn next_alternative(p: &mut Parser, open: &mut Open) -> Result<(), PatternError>
     Ok(())
 }
 
-/// Fails if a quantifier follows an assertion that cannot be quantified.
-fn assertion_end(p: &Parser, pattern: &[u32]) -> Result<(), PatternError> {
-    let unit = peek(pattern, p.at);
-    if unit == 0x2a || unit == 0x2b || unit == 0x3f || braces_at(pattern, p.at) {
-        return fail(p.at, Problem::NothingToRepeat);
-    }
-    Ok(())
-}
-
 /// `kind`, an Atom (or a QuantifiableAssertion outside Unicode mode) that held the groups after `groups_before`, with the
 /// Quantifier that follows it if there is one.
 fn quantified(p: &mut Parser, pattern: &[u32], kind: Kind, groups_before: usize) -> Result<Kind, PatternError> {
     let Some(Quantifier { min, max, greedy }) = quantifier(p, pattern)? else { return Ok(kind) };
-    if max == 0 {
-        return Ok(Kind::Nothing);
-    }
     grow(p, 5, p.at)?;
     let register = p.registers;
     p.registers = register.saturating_add(1);
@@ -195,17 +181,10 @@ fn close(p: &mut Parser, pattern: &[u32], open: Open) -> Result<Kind, PatternErr
         Opener::Whole => return fail(p.at, Problem::Internal),
         Opener::Plain => body,
         Opener::Capture(group) => Kind::Capture { group, backward: open.mode.backward, body: add_node(p, body) },
-        Opener::Ahead { negative } => {
-            let look = Kind::Look { negative, body: add_node(p, body) };
-            if p.unicode {
-                assertion_end(p, pattern)?;
-                return Ok(look);
-            }
-            // Annex B.1.2: QuantifiableAssertion.
-            look
-        }
-        Opener::Behind { negative } => {
-            assertion_end(p, pattern)?;
+        // Annex B.1.2: QuantifiableAssertion.
+        Opener::Ahead { negative } if !p.unicode => Kind::Look { negative, body: add_node(p, body) },
+        // A quantifier after these is read as the next term, which finds nothing to repeat.
+        Opener::Ahead { negative } | Opener::Behind { negative } => {
             return Ok(Kind::Look { negative, body: add_node(p, body) });
         }
     };
@@ -315,7 +294,8 @@ fn modifiers(p: &mut Parser, pattern: &[u32], mode: Mode, start: usize) -> Resul
     Ok(Mode { ignore_case, multiline, dot_all, backward: mode.backward })
 }
 
-/// Term at `p.at` that is no group: an Assertion, or an Atom with an optional Quantifier.
+/// Term at `p.at` that is no group: an Assertion, or an Atom with an optional Quantifier. A quantifier after an assertion is read as the
+/// next term, which finds nothing to repeat.
 fn term(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<Kind, PatternError> {
     let start = p.at;
     grow(p, 1, start)?;
@@ -323,17 +303,14 @@ fn term(p: &mut Parser, pattern: &[u32], mode: Mode) -> Result<Kind, PatternErro
     let second = peek(pattern, plus(start, 1));
     if unit == 0x5e {
         skip(p, 1);
-        assertion_end(p, pattern)?;
         return Ok(Kind::One(Inst::LineStart { multiline: mode.multiline }));
     }
     if unit == 0x24 {
         skip(p, 1);
-        assertion_end(p, pattern)?;
         return Ok(Kind::One(Inst::LineEnd { multiline: mode.multiline }));
     }
     if unit == 0x5c && (second == 0x62 || second == 0x42) {
         skip(p, 2);
-        assertion_end(p, pattern)?;
         return Ok(Kind::One(Inst::WordBoundary { negated: second == 0x42, extra: mode.ignore_case && p.unicode }));
     }
     let groups_before = p.groups;
@@ -663,7 +640,6 @@ fn write_node(code: &mut Vec<Inst>, tasks: &mut Vec<Task>, jumps: usize, kind: K
             code.push(Inst::Mark { register });
             tasks.push(Task::Node(body));
         }
-        Kind::Nothing => {}
     }
 }
 

@@ -434,9 +434,6 @@ pub(crate) fn unicode_escape(p: &mut Parser, pattern: &[u32], unicode: bool, by_
                 return None;
             }
             value = value * 16 + digit;
-            if value > MAX_CODE_POINT {
-                return None;
-            }
             any = true;
             at += 1;
         }

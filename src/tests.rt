@@ -705,9 +705,9 @@ fn what_surprises_without_u() {
 #[test]
 #[partial]
 fn default_limits() {
-    // 2 steps for each pair of letters, against 10 million and a thousand for each.
-    assert!(!regex("a*b", "").is_match(&"a".repeat(2_400)).unwrap());
-    assert!(regex("a*b", "").is_match(&"a".repeat(2_600)) == Err(SearchError::TooManySteps));
+    // 3 steps for each pair of letters, against 10 million and a thousand for each.
+    assert!(!regex("a*b", "").is_match(&"a".repeat(1_900)).unwrap());
+    assert!(regex("a*b", "").is_match(&"a".repeat(2_100)) == Err(SearchError::TooManySteps));
     let date = regex("^\\d{4}-\\d\\d-\\d\\d$", "u").with_limits(Limits::new().steps(1_000));
     assert!(date.is_match("2026-12-25").unwrap() && !date.is_match("2026-12-255").unwrap());
 }

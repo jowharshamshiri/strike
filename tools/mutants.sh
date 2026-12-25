@@ -281,6 +281,8 @@ mutant steps-clear long_work_costs_more_steps matcher.rt '            m.extra = 
 ' ''
 mutant steps-groups long_work_costs_more_steps matcher.rt '        spend(left, slots.saturating_add(program.registers));
 ' ''
+mutant steps-characters default_limits matcher.rt '            m.extra = m.extra.saturating_add(READ);
+' ''
 mutant memory a_search_stops_at_its_memory matcher.rt '        if m.stack.len() > most {' '        if false {'
 mutant steps-all a_search_stops_at_its_steps regex.rt 'let found = search(self.program, input, &mut self.machine, self.at, false, &mut self.steps, self.memory);' 'let mut steps = self.steps;
         let found = search(self.program, input, &mut self.machine, self.at, false, &mut steps, self.memory);'

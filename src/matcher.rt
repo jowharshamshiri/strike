@@ -13,7 +13,8 @@
 //! What costs a step, so that a step takes about the same time whatever the pattern:
 //!
 //! - an instruction that is run, and an entry that is taken off the stack
-//! - each character that a quantifier over one character goes over, or gives back
+//! - each character that a quantifier over one character reads, three steps, since to find it in a class takes longer than most steps; and each
+//!   that it gives back, one
 //! - each string of a set that is tried, and each 4 characters that a string or a back reference compares
 //! - each group that an iteration clears or that a named back reference looks through
 //! - each entry of the stack that the end of a lookaround passes
@@ -50,6 +51,9 @@ const NONE: usize = usize::MAX;
 
 /// The bytes that an entry of the stack takes.
 const FRAME: usize = 32;
+
+/// The steps that a character costs beside the turn of the loop, when a quantifier over one character reads it.
+const READ: usize = 2;
 
 /// How many characters are compared for a step.
 const COMPARED: usize = 4;
@@ -437,6 +441,7 @@ fn run_characters(program: &Program, input: Text<'_>, m: &mut Machine, min: u64,
         }
         let must = m.count < min || is_resumed;
         if must || (greedy && m.count < max) {
+            m.extra = m.extra.saturating_add(READ);
             if let Some(next) = past_character(program, input, inst, m.pos) {
                 m.count = m.count.saturating_add(1);
                 m.pos = next;

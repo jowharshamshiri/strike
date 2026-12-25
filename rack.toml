@@ -1,7 +1,7 @@
 schema = 1
 name = "strike"
 kind = "lib"
-version = "0.7.126"
+version = "0.8.130"
 toolchain = "0.3.58"
 description = "Regular expressions as JavaScript has them (ECMA-262, 2026 edition): search text, take its parts by name, replace and split, with a limit on the steps that a search takes"
 homepage = "https://github.com/jowharshamshiri/strike"

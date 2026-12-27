@@ -11,7 +11,7 @@
 //! Every function ends, does not panic and stays in bounds, on any pattern and any text. That the answers are JavaScript's is
 //! tested and not proved.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-macos")]
 #![total]
 
 mod class;

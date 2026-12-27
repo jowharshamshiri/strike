@@ -3,9 +3,9 @@
 
 module(name = "can.strike")
 
-bazel_dep(name = "rattle", version = "0.3.58")
+bazel_dep(name = "rattle", version = "0.27.376")
 local_path_override(
     module_name = "rattle",
     path = ".rack/toolchain/rattle",
 )
-# rack-generated sha256:becbfbb6efadc5daeb3772113d8031e4c11182163ddf48779b1b6ac5aee8db7c
+# rack-generated sha256:c79c5740b7b3e937b226bd9a9a53574dcc9687370519b485ebc667f06043ce7d

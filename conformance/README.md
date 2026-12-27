@@ -1,6 +1,6 @@
 # Conformance
 
-`run.sh` compares strike with Unicode's files, with Test262 and with a clock, and fails if anything differs. It needs an installed Rattle toolchain 0.3.58, and fetches some 400 MB the first time. It takes under a minute once built.
+`run.sh` compares strike with Unicode's files, with Test262 and with a clock, and fails if anything differs. It needs an installed Rattle toolchain 0.27.376, and fetches some 400 MB the first time. It takes under a minute once built.
 
 | What | From | Comparisons |
 |---|---|---|

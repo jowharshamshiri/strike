@@ -251,7 +251,7 @@ one. `memory` is for one search. `match_at` finds a match only at `start`, as th
 
 ## What is proved
 
-`rack build` checks these claims, with Rattle toolchain 0.3.58.
+`rack build` checks these claims, with Rattle toolchain 0.27.376.
 
 - **Total:** every function ends and does not panic, for every pattern and every text, `Display::fmt` of both errors among them. That does not cover running out of memory. The methods that Rattle's `Iterator` has of itself and does not promise to end, such as
   `count`, are not among them; a `for` loop over `matches` is proved to end.
